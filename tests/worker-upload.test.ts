@@ -3,6 +3,13 @@ import worker from "../src/worker.js";
 
 const ENV = { TELEGRAM_BOT_TOKEN: "123:test-token", MCP_AUTH_TOKEN: "secret-token" };
 
+/** File global is missing on Node 18; FormData creates the File for us. */
+function filePart(parts: BlobPart[], name: string, type = "application/octet-stream"): File {
+  const form = new FormData();
+  form.append("f", new Blob(parts, { type }), name);
+  return form.get("f") as File;
+}
+
 function uploadRequest(form: FormData, token: string | null = "secret-token"): Request {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -13,7 +20,7 @@ function zipForm(): FormData {
   const form = new FormData();
   form.set("chat_id", "-1004491533337");
   form.set("caption", "CNE 322 - Solar Tracker Lab Project");
-  form.set("document", new File([Buffer.from("PK fake zip")], "CNE322_SolarTracker.zip", { type: "application/zip" }));
+  form.set("document", filePart([Buffer.from("PK fake zip")], "CNE322_SolarTracker.zip", "application/zip"));
   return form;
 }
 
@@ -76,7 +83,7 @@ describe("POST /upload (curl local-file endpoint)", () => {
     expect(JSON.stringify(await res1.json())).toMatch(/file|document/i);
 
     const noChat = new FormData();
-    noChat.set("document", new File(["x"], "a.zip"));
+    noChat.set("document", filePart(["x"], "a.zip"));
     const res2 = await worker.fetch(uploadRequest(noChat), ENV);
     expect(res2.status).toBe(400);
     expect(JSON.stringify(await res2.json())).toMatch(/chat_id/);
@@ -100,7 +107,7 @@ describe("POST /upload (curl local-file endpoint)", () => {
     vi.stubGlobal("fetch", mockFetch);
     const form = new FormData();
     form.set("chat_id", "1");
-    form.set("photo", new File([Buffer.from([0xff, 0xd8])], "a.jpg", { type: "image/jpeg" }));
+    form.set("photo", filePart([Buffer.from([0xff, 0xd8])], "a.jpg", "image/jpeg"));
     const res = await worker.fetch(uploadRequest(form), ENV);
     expect(res.status).toBe(200);
     expect(String(mockFetch.mock.calls[0][0])).toContain("/sendPhoto");
