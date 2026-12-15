@@ -2,7 +2,8 @@
  * Cloudflare Worker entry point.
  *
  * Exposes the same MCP server as the stdio build (src/index.ts) over
- * stateless Streamable HTTP at POST /mcp, using the SDK's web-standard
+ * stateless Streamable HTTP at POST /mcp, plus a curl-friendly multipart
+ * POST /upload for local files, using the SDK's web-standard
  * transport. A fresh server is built per request; no session state is kept.
  *
  * Secrets (wrangler secret put / .dev.vars):
@@ -36,6 +37,7 @@
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { loadConfig } from "./core/config.js";
 import { buildServer } from "./mcp/server.js";
+import { TelegramClient, TelegramApiError, FileAttachment } from "./telegram/telegram-client.js";
 import { R2BucketLike, R2FileStore, parseTtl, serveStoredFile } from "./core/file-store.js";
 
 export interface Env {
@@ -70,6 +72,167 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+/** File field name → Bot API method, for the curl /upload endpoint. */
+const UPLOAD_FIELD_METHODS: Record<string, string> = {
+  document: "sendDocument",
+  photo: "sendPhoto",
+  video: "sendVideo",
+  audio: "sendAudio",
+  voice: "sendVoice",
+  animation: "sendAnimation",
+  sticker: "sendSticker",
+  video_note: "sendVideoNote",
+};
+
+/** Telegram's multipart ceiling; also the /upload cap. */
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+/**
+ * POST /upload — the curl-friendly local-file front door.
+ *
+ * A bare local path string can never work through telegram_call: this Worker
+ * cannot read the caller's disk, and Telegram treats a string file field as a
+ * file_id or URL. So the bytes travel in the request, Bot-API style:
+ *
+ *   curl -X POST https://<worker>/upload \
+ *     -H "Authorization: Bearer <MCP_AUTH_TOKEN>" \
+ *     -F chat_id=-1004491533337 -F caption="..." \
+ *     -F document=@/tmp/cne322/zipout/CNE322_SolarTracker.zip
+ *
+ * The file field name picks the method (document→sendDocument, photo→sendPhoto,
+ * …); an explicit `method` field may override it but only within that allowlist.
+ * Other string fields pass through to Telegram. Extra file parts (thumbnail,
+ * cover) are forwarded as-is. Auth is the same MCP_AUTH_TOKEN as /mcp, and it
+ * is REQUIRED here: without a configured token the endpoint stays closed
+ * rather than becoming an open relay to the bot.
+ */
+async function handleUpload(request: Request, env: Env): Promise<Response> {
+  if (!env.MCP_AUTH_TOKEN) {
+    return json(
+      { ok: false, error: "upload_disabled", message: "Set the MCP_AUTH_TOKEN secret to enable POST /upload." },
+      503
+    );
+  }
+  if (!isAuthorized(request, env.MCP_AUTH_TOKEN)) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  if (request.method !== "POST") {
+    return json({ ok: false, error: "method_not_allowed", message: "POST multipart/form-data to /upload." }, 405);
+  }
+
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return json(
+      { ok: false, error: "invalid_form", message: "Expected multipart/form-data, e.g. curl -F document=@file.zip -F chat_id=<id>." },
+      400
+    );
+  }
+
+  const params: Record<string, unknown> = {};
+  const attachments = new Map<string, FileAttachment>();
+  const primaryFields: string[] = [];
+  let explicitMethod: string | undefined;
+
+  for (const [name, value] of form.entries()) {
+    if (typeof value === "string") {
+      if (name === "method") explicitMethod = value;
+      else params[name] = value;
+      continue;
+    }
+    // File part. Never log its contents or name beyond what Telegram returns.
+    const cap = Math.min(
+      MAX_UPLOAD_BYTES,
+      parseInt(typeof env.TELEGRAM_MAX_FILE_SIZE === "string" ? env.TELEGRAM_MAX_FILE_SIZE : "", 10) || MAX_UPLOAD_BYTES
+    );
+    if (value.size > cap) {
+      return json(
+        {
+          ok: false,
+          error: "file_too_large",
+          message: `${name} is ${(value.size / 1048576).toFixed(1)} MB — the upload limit is ${Math.round(cap / 1048576)} MB (Telegram accepts at most 50 MB).`,
+        },
+        413
+      );
+    }
+    attachments.set(name, { blob: value, filename: value.name || name });
+    if (name in UPLOAD_FIELD_METHODS) primaryFields.push(name);
+  }
+
+  if (primaryFields.length === 0) {
+    return json(
+      {
+        ok: false,
+        error: "missing_file",
+        message:
+          "No file part found. Attach one with curl -F document=@/path/to/file " +
+          `(field names: ${Object.keys(UPLOAD_FIELD_METHODS).join(", ")}).`,
+      },
+      400
+    );
+  }
+  if (primaryFields.length > 1) {
+    return json(
+      { ok: false, error: "multiple_files", message: `Send one primary file per request, got: ${primaryFields.join(", ")}.` },
+      400
+    );
+  }
+
+  const field = primaryFields[0];
+  const method = explicitMethod ?? UPLOAD_FIELD_METHODS[field];
+  if (!Object.values(UPLOAD_FIELD_METHODS).includes(method)) {
+    return json(
+      {
+        ok: false,
+        error: "method_not_allowed",
+        message: `method must be one of: ${Object.values(UPLOAD_FIELD_METHODS).join(", ")}.`,
+      },
+      400
+    );
+  }
+  if (UPLOAD_FIELD_METHODS[field] !== method) {
+    return json(
+      {
+        ok: false,
+        error: "method_field_mismatch",
+        message: `File field "${field}" is for ${UPLOAD_FIELD_METHODS[field]}, not ${method}. Rename the field to match.`,
+      },
+      400
+    );
+  }
+
+  if (!params.chat_id && !env.TELEGRAM_DEFAULT_CHAT_ID) {
+    return json(
+      { ok: false, error: "missing_chat_id", message: "chat_id is required: curl -F chat_id=<id>." },
+      400
+    );
+  }
+
+  let config;
+  try {
+    config = loadConfig(env as Record<string, string | undefined>);
+  } catch (error) {
+    return json({ ok: false, error: "server_misconfigured", message: (error as Error).message }, 500);
+  }
+
+  const client = new TelegramClient(config);
+  try {
+    const result = await client.uploadWithAttachments(method, params, attachments);
+    return json({ ok: true, result });
+  } catch (error) {
+    if (error instanceof TelegramApiError) {
+      const status = error.statusCode && error.statusCode >= 400 && error.statusCode < 600
+        ? error.statusCode
+        : 502;
+      return json({ ok: false, error_code: error.statusCode ?? status, description: error.message }, status);
+    }
+    return json({ ok: false, error: "upload_failed", message: (error as Error).message }, 502);
+  } finally {
+    client.destroy();
+  }
 }
 
 export default {
@@ -108,6 +271,10 @@ export default {
       // (visible in the Cloudflare dashboard observability / wrangler tail).
       console.log("telegram_update", JSON.stringify(update));
       return json({ ok: true });
+    }
+
+    if (url.pathname === "/upload") {
+      return handleUpload(request, env);
     }
 
     const fileTtl = parseTtl(env.FILES_TTL_SECONDS);

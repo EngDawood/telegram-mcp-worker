@@ -110,7 +110,21 @@ export const Caption = z
   })
   .describe("Caption (0-1024 visible chars; HTML tags/URLs excluded)");
 export const ParseMode = z.enum(["HTML", "Markdown", "MarkdownV2"]).describe("Formatting mode");
-export const FileInput = z.string().describe("File ID, HTTP URL, or absolute file path");
+export const FileInput = z
+  .union([
+    z.string(),
+    z.object({
+      base64: z.string().describe("File bytes, base64-encoded (max 20 MB of file)"),
+      filename: z.string().optional().describe("Name Telegram shows, e.g. report.zip"),
+      content_type: z.string().optional().describe("MIME type, e.g. application/zip"),
+    }),
+  ])
+  .describe(
+    "file_id, https URL, or upload object {base64, filename, content_type}. " +
+      "A local path only works when this server runs on the same machine; " +
+      "for a remote Worker use the base64 object or POST /upload with curl " +
+      "(telegram_format topic: upload)"
+  );
 export const ReplyMarkup = z.any().describe("InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove, or ForceReply");
 export const ReplyParameters = z.any().describe("ReplyParameters object");
 export const MessageEntities = z.any().describe("Array of MessageEntity objects");

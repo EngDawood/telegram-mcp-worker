@@ -146,7 +146,10 @@ function registerMetaTools(server: McpServer, client: TelegramClient, config: Co
 
   server.tool(
     "telegram_call",
-    "Call any Telegram Bot API method. Use telegram_find first to discover method names and required parameters.",
+    "Call any Telegram Bot API method. Use telegram_find first to discover method names and required parameters. " +
+      "To upload a local file, pass the file field as {\"base64\": \"...\", \"filename\": \"...\"} (max 20 MB) — " +
+      "a bare local path string cannot work on a remote server; with shell access, curl POST /upload " +
+      "with -F document=@/path/to/file instead (50 MB). See telegram_format topic 'upload'.",
     {
       method: z.string().describe("API method name (e.g. sendMessage, banChatMember)"),
       params: z.record(z.unknown()).optional().describe("Method parameters as JSON object"),

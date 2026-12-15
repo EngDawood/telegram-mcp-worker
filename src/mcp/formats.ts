@@ -59,15 +59,16 @@ or a local path written straight into the markdown will NOT work.
 **Local files and file_ids go through the \`media\` array**, referenced from the text by id.
 The link scheme must match the kind: \`tg://photo?id=\`, \`tg://video?id=\`, \`tg://audio?id=\` —
 pointing a \`tg://photo\` link at a video is rejected with RICH_MESSAGE_PHOTO_INVALID.
-Ids are 1–64 chars of \`A-Z a-z 0-9 _ -\`. Absolute local paths are uploaded as multipart
-(\`attach://\`) by this server; the 50 MB per-file ceiling applies.
+Ids are 1–64 chars of \`A-Z a-z 0-9 _ -\`. Upload objects (\`{"base64": "...", "filename": "..."}\`,
+see the \`upload\` topic) are sent as multipart (\`attach://\`); absolute local paths only work
+when this server runs on the same machine. The 50 MB per-file ceiling applies.
 
 \`\`\`json
 {
   "rich_message": {
     "markdown": "# Post\\n\\n![](tg://video?id=trailer \\"Caption\\")",
     "media": [
-      { "id": "trailer", "media": { "type": "video", "media": "C:\\\\clips\\\\trailer.mp4" } }
+      { "id": "trailer", "media": { "type": "video", "media": { "base64": "<bytes>", "filename": "trailer.mp4" } } }
     ]
   }
 }
@@ -160,7 +161,7 @@ const MEDIA: FormatDoc = {
   "chat_id": "@mychannel",
   "media": [
     { "type": "photo", "media": "https://host/a.jpg", "caption": "Only the first caption shows", "parse_mode": "HTML" },
-    { "type": "photo", "media": "C:\\\\path\\\\to\\\\local.jpg" },
+    { "type": "photo", "media": { "base64": "<bytes>", "filename": "local.jpg" } },
     { "type": "video", "media": "AgACAgIAAx...file_id", "cover": "https://host/cover.jpg" }
   ]
 }
@@ -174,9 +175,72 @@ Each \`media\` (and \`thumbnail\`, \`cover\`) accepts three sources, all handled
 - **HTTP(S) URL** — this server downloads it and uploads the bytes, so the 5 MB photo / 20 MB
   other-file ceiling on Telegram's own URL fetching does not apply. Failures are reported with the
   HTTP status or the real file size, never silently swapped for something else.
-- **Absolute local path** — uploaded as multipart and referenced as \`attach://\`.
+- **Upload object** \`{"base64": "...", "filename": "..."}\` — bytes uploaded as multipart
+  and referenced as \`attach://\` (see the \`upload\` topic; curl POST /upload for local paths).
+- **Absolute local path** — only when this server runs on the same machine as the file
+  (stdio build); a remote Worker rejects it with instructions.
 
 Upload ceiling is 10 MB for photos and 50 MB for other files. Captions follow the \`caption\` rules.`,
+};
+
+const UPLOAD: FormatDoc = {
+  topic: "upload",
+  applies: "send_document, send_photo, send_video, send_audio, send_voice, send_animation, send_sticker and every other file field",
+  summary: "Upload a local file: curl POST /upload with the path, or pass {base64, filename} in telegram_call. A bare local path string never works on a remote server.",
+  body: `# upload — sending a local file
+
+**A bare local path string does not work** when this server runs remotely (the Cloudflare
+Worker): it cannot read your disk, and Telegram treats a string file field as a file_id or
+URL — that is the "invalid file HTTP URL specified: URL host is empty" error. The bytes
+have to travel in the request. Two ways:
+
+## 1. curl — upload by local path (up to 50 MB)
+
+\`\`\`bash
+curl -X POST https://telegram-mcp-worker.engdawood.workers.dev/upload \
+  -H "Authorization: Bearer <MCP_AUTH_TOKEN>" \
+  -F chat_id=-1004491533337 \
+  -F caption="CNE 322 - Solar Tracker Lab Project" \
+  -F document=@/tmp/cne322/zipout/CNE322_SolarTracker.zip
+\`\`\`
+
+The file field name picks the method: \`document\`→sendDocument, \`photo\`→sendPhoto,
+\`video\`→sendVideo, \`audio\`→sendAudio, \`voice\`→sendVoice, \`animation\`→sendAnimation,
+\`sticker\`→sendSticker, \`video_note\`→sendVideoNote. Other fields (\`caption\`, \`parse_mode\`,
+…) pass through to Telegram; extra file parts like \`thumbnail=@thumb.jpg\` ride along.
+Auth is the same MCP_AUTH_TOKEN as the MCP endpoint (Bearer, or x-api-key header).
+The reply is Telegram's JSON: \`{"ok":true,"result":{...}}\`.
+
+## 2. telegram_call — base64 object (up to 20 MB of file)
+
+For MCP-only agents with no shell/curl. Put an OBJECT where the file string would go:
+
+\`\`\`json
+{
+  "method": "sendDocument",
+  "params": {
+    "chat_id": "-1004491533337",
+    "caption": "CNE 322 - Solar Tracker Lab Project",
+    "document": {
+      "base64": "<base64 of the file bytes>",
+      "filename": "CNE322_SolarTracker.zip",
+      "content_type": "application/zip"
+    }
+  }
+}
+\`\`\`
+
+Encode a local file with \`base64 -w0 CNE322_SolarTracker.zip\` (Linux) or
+\`base64 -i CNE322_SolarTracker.zip\` (macOS). The same object works for photo/video/audio/…
+and inside InputMedia (\`media[].media\`, \`thumbnail\`, \`cover\`). A \`data:<mime>;base64,...\`
+string is accepted too. Cap is 20 MB of file because base64 inflates the JSON request by a
+third; bigger files go through curl /upload or an https URL.
+
+## What still works as a plain string
+- **file_id** — already on Telegram's servers, cheapest.
+- **https URL** — this server downloads it and uploads the bytes (50 MB ceiling).
+- **Absolute local path** — ONLY when this server runs on the same machine as the file
+  (the stdio build). On the Worker it is rejected immediately with these instructions.`,
 };
 
 const REPLY_MARKUP: FormatDoc = {
@@ -310,6 +374,7 @@ export const FORMATS: FormatDoc[] = [
   RICH_MESSAGE,
   CAPTION,
   MEDIA,
+  UPLOAD,
   REPLY_MARKUP,
   POLL,
   CHECKLIST,
@@ -340,7 +405,8 @@ const ALIASES: Record<string, string> = {
   картинки: "media",
   альбом: "media",
   видео: "media",
-  файл: "media",
+  файл: "upload",
+  загрузка: "upload",
   кнопки: "reply_markup",
   клавиатура: "reply_markup",
   опрос: "poll",
@@ -371,8 +437,17 @@ const ALIASES: Record<string, string> = {
   send_media_group: "media",
   inputmedia: "media",
   video: "media",
-  upload: "media",
-  file: "media",
+  upload: "upload",
+  local_file: "upload",
+  local_path: "upload",
+  file_upload: "upload",
+  send_document: "upload",
+  senddocument: "upload",
+  document: "upload",
+  base64: "upload",
+  curl: "upload",
+  zip: "upload",
+  file: "upload",
   keyboard: "reply_markup",
   button: "reply_markup",
   buttons: "reply_markup",
@@ -405,5 +480,6 @@ export function formatIndex(): string {
     ...FORMATS.map((f) => `- **${f.topic}** — ${f.summary}\n  applies to: ${f.applies}`),
     "",
     "Posting something longer than a 1024-character caption? Ask for `rich_message`.",
+    "Uploading a local file? Ask for `upload` — a bare path string never works on a remote server.",
   ].join("\n");
 }

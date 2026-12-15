@@ -36,6 +36,11 @@
   (same token, four options; headers preferred — URLs get logged).
 - **GitHub-connected deployment** — pushes to `main` deploy automatically
   from the Cloudflare dashboard.
+- **Local-file uploads** — `POST /upload` accepts a curl multipart file
+  (`-F document=@/path/to/file.zip`, up to 50 MB), and `telegram_call` file
+  fields accept a `{base64, filename, content_type}` object (up to 20 MB).
+  A bare local path string is rejected with instructions instead of
+  Telegram's opaque "invalid file HTTP URL specified" error.
 
 Everything else — the tool registry with Zod validation, rate limiting,
 circuit breaker, retry with backoff, token masking, meta-mode and the
@@ -141,6 +146,59 @@ Optional plain variables (`TELEGRAM_DEFAULT_CHAT_ID`,
 documented in `src/config.ts`; `TELEGRAM_META_MODE` is covered in
 [Meta-mode](#meta-mode) above.
 
+## Uploading local files
+
+A local path string (`"/tmp/report.zip"`, `"file:///tmp/report.zip"`) can
+never work through `telegram_call` on the Worker: the Worker cannot read
+your disk, and Telegram treats a string file field as a `file_id` or URL.
+The bytes have to travel in the request. Two routes:
+
+**curl — upload by local path (up to 50 MB):**
+
+```bash
+curl -X POST https://telegram-mcp-worker.engdawood.workers.dev/upload \
+  -H "Authorization: Bearer <MCP_AUTH_TOKEN>" \
+  -F chat_id=-1004491533337 \
+  -F caption="CNE 322 - Solar Tracker Lab Project" \
+  -F document=@/tmp/cne322/zipout/CNE322_SolarTracker.zip
+```
+
+The file field name picks the method (`document`→`sendDocument`,
+`photo`→`sendPhoto`, `video`→`sendVideo`, `audio`→`sendAudio`,
+`voice`→`sendVoice`, `animation`→`sendAnimation`, `sticker`→`sendSticker`,
+`video_note`→`sendVideoNote`); an explicit `method` field may override it
+within that allowlist. Other fields (`caption`, `parse_mode`, …) pass
+through to Telegram, and extra file parts (`thumbnail=@thumb.jpg`) ride
+along. Auth is the same `MCP_AUTH_TOKEN` as `/mcp` (Bearer or `x-api-key`
+header) and is required — without the secret set, `/upload` stays closed.
+The reply is Telegram's JSON (`{"ok":true,"result":{...}}`).
+
+**telegram_call — base64 object (up to 20 MB of file), for MCP-only agents:**
+
+```json
+{
+  "method": "sendDocument",
+  "params": {
+    "chat_id": "-1004491533337",
+    "caption": "CNE 322 - Solar Tracker Lab Project",
+    "document": {
+      "base64": "<output of: base64 -w0 CNE322_SolarTracker.zip>",
+      "filename": "CNE322_SolarTracker.zip",
+      "content_type": "application/zip"
+    }
+  }
+}
+```
+
+The same object works for every file field and inside InputMedia
+(`media[].media`, `thumbnail`, `cover`); a `data:<mime>;base64,...` string
+is accepted too. The 20 MB cap exists because base64 inflates the JSON
+request by a third — bigger files go through curl or an https URL.
+`file_id` and https URL strings keep working as before, and absolute local
+paths still work in the stdio build, where the server shares your disk.
+Agents can ask `telegram_format` for the `upload` topic to get these
+instructions in-band.
+
 ## Webhook
 
 Register the webhook through the MCP server itself by calling `setWebhook`
@@ -210,8 +268,10 @@ Put the secrets in a `.dev.vars` file first (see Local development above).
 Features of the original Node build that rely on a local filesystem return
 errors on Workers:
 
-- Uploading files from local paths (sending by `file_id`, URL or bytes
-  works as before)
+- Uploading by bare local path string — the Worker has no access to your
+  filesystem. Use `POST /upload` with curl or a `{base64, filename}` object
+  instead (see [Uploading local files](#uploading-local-files)); sending by
+  `file_id` or URL works as before
 - The TRAIL log tools
 - Mirroring URL media to disk
 

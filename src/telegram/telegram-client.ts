@@ -19,6 +19,99 @@ function isHttpUrl(value: unknown): value is string {
 }
 
 /**
+ * Cap for base64-in-params uploads. Telegram accepts 50 MB multipart, but base64
+ * inflates bytes by a third and the whole payload rides inside one MCP JSON
+ * request held in Worker memory — 20 MB of file (~27 MB of JSON) is the sane
+ * ceiling there. Bigger files: host them and pass an https URL, or use the
+ * Worker's curl-friendly POST /upload endpoint (full 50 MB).
+ */
+export const MAX_BASE64_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+/** A file part to append to a multipart request, keyed by its form field name. */
+export interface FileAttachment {
+  blob: Blob;
+  filename: string;
+}
+
+/** Marker left in params where a base64 upload object sat; the bytes live in attachments. */
+const UPLOAD_MARKER = "__telegram_upload__";
+
+function isUploadMarker(value: unknown): boolean {
+  return (
+    typeof value === "object" && value !== null &&
+    (value as Record<string, unknown>)[UPLOAD_MARKER] === true
+  );
+}
+
+/**
+ * Does this string look like a path on the CALLER's disk rather than a file_id?
+ * file_ids are opaque [A-Za-z0-9_-] tokens — they never start with /, ~, . or a
+ * drive letter and never contain a scheme or backslash.
+ */
+function looksLikeLocalPath(value: string): boolean {
+  if (/^(https?|attach|tg|data):/i.test(value)) return false;
+  return (
+    /^file:\/\//i.test(value) ||
+    value.includes("/") ||
+    value.includes("\\") ||
+    // "report.zip" — a file_id never contains a dot, so an extension means a path
+    /\.[A-Za-z0-9]{1,10}$/.test(value)
+  );
+}
+
+function localPathError(field: string, value: string): TelegramApiError {
+  return new TelegramApiError(
+    `${field}: "${value}" is a local path on your machine — this server cannot read it ` +
+      `(on the Cloudflare Worker there is no access to your filesystem, and Telegram itself ` +
+      `only accepts a file_id or an http(s) URL as a string). Upload the bytes instead: ` +
+      `curl -X POST <worker>/upload -H "Authorization: Bearer <MCP_AUTH_TOKEN>" ` +
+      `-F chat_id=<id> -F ${field}=@${value.replace(/^file:\/\//i, "")} — or pass ` +
+      `${field} as {"base64": "...", "filename": "..."} via telegram_call, an https URL, ` +
+      `or a file_id. Ask telegram_format for the "upload" topic.`,
+    400
+  );
+}
+
+/** Strict base64 decode: whitespace tolerated, anything else malformed is rejected. */
+function decodeBase64(field: string, input: string, cap: number): Uint8Array {
+  const compact = input.replace(/\s+/g, "");
+  if (compact.length === 0 || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new TelegramApiError(
+      `${field}: "base64" is not valid base64. Encode the file bytes first ` +
+        `(e.g. base64 -w0 file.zip) and pass {"base64": "...", "filename": "file.zip"}.`,
+      400
+    );
+  }
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+  const byteLength = (compact.length / 4) * 3 - padding;
+  if (byteLength > cap) {
+    throw new TelegramApiError(
+      `${field}: upload is ${(byteLength / 1048576).toFixed(1)} MB, which exceeds the ` +
+        `${Math.round(cap / 1048576)} MB limit for base64 uploads through telegram_call. ` +
+        `Use the curl /upload endpoint (50 MB) or pass an https URL instead.`,
+      413
+    );
+  }
+  let binary: string;
+  try {
+    binary = atob(compact);
+  } catch {
+    throw new TelegramApiError(`${field}: "base64" could not be decoded.`, 400);
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function sanitizeFilename(name: unknown, contentType: string | undefined): string {
+  const raw = typeof name === "string" ? name : "";
+  const base = raw.split(/[\\/]/).pop()?.replace(/[\u0000-\u001f"]/g, "").trim() ?? "";
+  if (base) return base;
+  const ext = contentType && MIME_EXTENSIONS[contentType.split(";")[0].trim().toLowerCase()];
+  return `file${ext ?? ".bin"}`;
+}
+
+/**
  * Every InputMedia object reachable from a call's params, wherever it hides:
  * sendMediaGroup's `media` array, editMessageMedia's single `media` object, and the
  * InputRichMessageMedia entries in `rich_message.media` (each of which wraps its own
@@ -158,7 +251,15 @@ export class TelegramClient {
       }
     }
 
-    const chatId = resolvedParams.chat_id as string | undefined;
+    // Base64 upload objects / data: URIs become multipart attachments here, and
+    // local paths that don't exist on THIS machine fail fast with guidance —
+    // forwarding them made Telegram answer "invalid file HTTP URL specified:
+    // URL host is empty", which tells the caller nothing.
+    const prepared = await this.prepareUploads(resolvedParams);
+    const preparedParams = prepared.params;
+    const attachments = prepared.attachments;
+
+    const chatId = preparedParams.chat_id as string | undefined;
 
     this.circuitBreaker.check();
     await this.rateLimiter.acquire(chatId);
@@ -169,16 +270,130 @@ export class TelegramClient {
     // accepts PDF and ZIP), so videos and large images failed. Uploading the bytes lifts
     // that to 10 MB / 50 MB and behaves the same for every link — one path, no retry
     // dance, and a precise error when a link genuinely cannot be used.
-    if (this.collectRemoteUrls(resolvedParams).length > 0) {
-      const mirrored = await this.mirrorRemoteFiles(resolvedParams);
+    if (this.collectRemoteUrls(preparedParams).length > 0) {
+      const mirrored = await this.mirrorRemoteFiles(preparedParams);
       try {
-        return await this.callWithRetry(method, mirrored.params, true);
+        return await this.callWithRetry(method, mirrored.params, attachments);
       } finally {
         await Promise.all(mirrored.tempFiles.map((f) => unlink(f).catch(() => undefined)));
       }
     }
 
-    return this.callWithRetry(method, resolvedParams, this.hasFileParams(resolvedParams));
+    const multipart = attachments.size > 0 || this.hasFileParams(preparedParams);
+    return this.callWithRetry(method, preparedParams, multipart ? attachments : null);
+  }
+
+  /**
+   * Send a call whose file parts are already bytes (the Worker's POST /upload
+   * curl endpoint). `attachments` is keyed by form field name — e.g.
+   * { document: { blob, filename } } for sendDocument. Extra parts such as a
+   * thumbnail ride along the same way.
+   */
+  async uploadWithAttachments(
+    method: string,
+    params: Record<string, unknown>,
+    attachments: Map<string, FileAttachment>
+  ): Promise<unknown> {
+    const resolvedParams = this.applyDefaults(params);
+    this.circuitBreaker.check();
+    await this.rateLimiter.acquire(resolvedParams.chat_id as string | undefined);
+    return this.callWithRetry(method, resolvedParams, attachments);
+  }
+
+  /**
+   * Walk every file slot (top-level fields + InputMedia media/thumbnail/cover)
+   * and normalize what an agent may put there:
+   *  - {"base64": "...", "filename": "...", "content_type": "..."} → attachment
+   *  - "data:<mime>;base64,..." → attachment
+   *  - a local path that exists on this machine → left for multipart reading
+   *  - a local path that does NOT exist here → clear error, no Telegram call
+   *  - file_id / http(s) URL / attach:// strings → untouched
+   * Returns a cloned params object; the caller's objects are never mutated.
+   */
+  private async prepareUploads(
+    params: Record<string, unknown>
+  ): Promise<{ params: Record<string, unknown>; attachments: Map<string, FileAttachment> }> {
+    const copy = structuredClone(params) as Record<string, unknown>;
+    const attachments = new Map<string, FileAttachment>();
+    const cap = Math.min(this.config.maxFileSize, MAX_BASE64_UPLOAD_BYTES);
+    let counter = 0;
+
+    const slots: { field: string; get: () => unknown; set: (v: unknown) => void; topLevel: boolean }[] = [];
+    for (const field of FILE_FIELDS) {
+      if (field in copy) {
+        slots.push({ field, get: () => copy[field], set: (v) => { copy[field] = v; }, topLevel: true });
+      }
+    }
+    for (const item of inputMediaObjects(copy)) {
+      for (const field of ["media", "thumbnail", "cover"]) {
+        if (field in item) {
+          slots.push({ field, get: () => item[field], set: (v) => { item[field] = v; }, topLevel: false });
+        }
+      }
+    }
+
+    for (const slot of slots) {
+      const value = slot.get();
+      if (value === undefined || value === null) continue;
+
+      const attach = (blob: Blob, filename: string) => {
+        if (slot.topLevel) {
+          attachments.set(slot.field, { blob, filename });
+          slot.set({ [UPLOAD_MARKER]: true });
+        } else {
+          const name = `upload${counter++}`;
+          attachments.set(name, { blob, filename });
+          slot.set(`attach://${name}`);
+        }
+      };
+
+      if (typeof value === "object") {
+        const obj = value as Record<string, unknown>;
+        if (typeof obj.base64 !== "string") {
+          throw new TelegramApiError(
+            `${slot.field}: expected a file_id, an https URL, or an upload object ` +
+              `{"base64": "...", "filename": "...", "content_type": "..."}. ` +
+              `Ask telegram_format for the "upload" topic.`,
+            400
+          );
+        }
+        const contentType = typeof obj.content_type === "string" ? obj.content_type : undefined;
+        const bytes = decodeBase64(slot.field, obj.base64, cap);
+        attach(
+          new Blob([Buffer.from(bytes)], { type: contentType ?? "application/octet-stream" }),
+          sanitizeFilename(obj.filename, contentType)
+        );
+        continue;
+      }
+
+      if (typeof value !== "string") continue;
+
+      const dataUri = /^data:([^;,]*)(;base64)?,([\s\S]*)$/.exec(value);
+      if (dataUri) {
+        if (!dataUri[2]) {
+          throw new TelegramApiError(
+            `${slot.field}: only base64 data: URIs are supported (data:<mime>;base64,...).`,
+            400
+          );
+        }
+        const contentType = dataUri[1] || "application/octet-stream";
+        const bytes = decodeBase64(slot.field, dataUri[3], cap);
+        attach(new Blob([Buffer.from(bytes)], { type: contentType }), sanitizeFilename(undefined, contentType));
+        continue;
+      }
+
+      if (looksLikeLocalPath(value)) {
+        // A file:// URL naming a file on THIS machine (stdio build) still works.
+        const bare = value.replace(/^file:\/\//i, "");
+        if (bare !== value && (await this.isLocalFile(bare))) {
+          slot.set(bare);
+        } else if (!(await this.isLocalFile(value))) {
+          throw localPathError(slot.field, value);
+        }
+      }
+    }
+
+    return { params: copy, attachments };
   }
 
   /** Every http(s) URL sitting in a file field, including inside InputMedia. */
@@ -261,12 +476,12 @@ export class TelegramClient {
   private async callWithRetry(
     method: string,
     params: Record<string, unknown>,
-    hasFiles: boolean,
+    attachments: Map<string, FileAttachment> | null,
     attempt = 1
   ): Promise<unknown> {
     try {
-      const result = hasFiles
-        ? await this.callMultipart(method, params)
+      const result = attachments
+        ? await this.callMultipart(method, params, attachments)
         : await this.callJson(method, params);
 
       this.circuitBreaker.recordSuccess();
@@ -288,7 +503,7 @@ export class TelegramClient {
           const waitMs = retryAfter * 1000;
           log("warn", `Rate limited on ${method}, waiting ${retryAfter}s (attempt ${attempt}/${this.config.maxRetries})`);
           await sleep(waitMs);
-          return this.callWithRetry(method, params, hasFiles, attempt + 1);
+          return this.callWithRetry(method, params, attachments, attempt + 1);
         }
         throw error; // Exhausted retries on 429
       }
@@ -304,7 +519,7 @@ export class TelegramClient {
         const backoffMs = Math.min(1000 * Math.pow(2, attempt - 1), 10_000);
         log("warn", `Retrying ${method} in ${backoffMs}ms (attempt ${attempt + 1}/${this.config.maxRetries})`);
         await sleep(backoffMs);
-        return this.callWithRetry(method, params, hasFiles, attempt + 1);
+        return this.callWithRetry(method, params, attachments, attempt + 1);
       }
 
       throw error;
@@ -329,12 +544,24 @@ export class TelegramClient {
     }
   }
 
-  private async callMultipart(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private async callMultipart(
+    method: string,
+    params: Record<string, unknown>,
+    attachments: Map<string, FileAttachment>
+  ): Promise<unknown> {
     const url = `${this.baseUrl}/${method}`;
     const formData = new FormData();
 
+    // Byte uploads (base64 objects, data: URIs, curl /upload parts). Top-level
+    // fields are keyed by their own name; InputMedia parts are keyed upload<N>
+    // and referenced from the media JSON as attach://upload<N>.
+    for (const [name, attachment] of attachments) {
+      formData.append(name, attachment.blob, attachment.filename);
+    }
+
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined || value === null) continue;
+      if (isUploadMarker(value)) continue; // bytes already appended above
 
       if (typeof value === "string" && (await this.isLocalFile(value))) {
         const file = await this.readLocalFile(value);
