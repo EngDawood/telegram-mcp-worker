@@ -388,3 +388,102 @@ describe("TelegramClient", () => {
     client.destroy();
   });
 });
+
+describe("byte uploads and local paths", () => {
+  let client: TelegramClient;
+  beforeEach(() => { client = new TelegramClient(makeConfig()); });
+  afterEach(() => { client.destroy(); vi.unstubAllGlobals(); });
+
+  function okFetch() {
+    const mockFetch = vi.fn().mockResolvedValue({
+      json: () => Promise.resolve({ ok: true, result: { message_id: 9 } }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+    return mockFetch;
+  }
+
+  it("uploads a base64 document object as multipart with bytes, filename and params intact", async () => {
+    const mockFetch = okFetch();
+    const bytes = Buffer.from("PK\x03\x04 fake zip bytes");
+    await client.call("sendDocument", {
+      chat_id: "-1004491533337",
+      caption: "CNE 322 - Solar Tracker Lab Project",
+      document: { base64: bytes.toString("base64"), filename: "CNE322_SolarTracker.zip", content_type: "application/zip" },
+    });
+    const form = mockFetch.mock.calls[0][1].body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(form.get("chat_id")).toBe("-1004491533337");
+    expect(form.get("caption")).toBe("CNE 322 - Solar Tracker Lab Project");
+    const file = form.get("document") as File;
+    expect(file).toBeInstanceOf(Blob);
+    expect(file.name).toBe("CNE322_SolarTracker.zip");
+    expect(file.type).toBe("application/zip");
+    expect(Buffer.from(await file.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("uploads base64 inside sendMediaGroup via attach://", async () => {
+    const mockFetch = okFetch();
+    await client.call("sendMediaGroup", {
+      chat_id: 1,
+      media: [{ type: "document", media: { base64: Buffer.from("hi").toString("base64"), filename: "a.txt" } }],
+    });
+    const form = mockFetch.mock.calls[0][1].body as FormData;
+    const media = JSON.parse(form.get("media") as string);
+    expect(media[0].media).toMatch(/^attach:\/\//);
+    const name = media[0].media.replace("attach://", "");
+    expect(form.get(name)).toBeInstanceOf(Blob);
+  });
+
+  it("accepts a data: URI as an upload", async () => {
+    const mockFetch = okFetch();
+    await client.call("sendDocument", {
+      chat_id: 1,
+      document: `data:text/plain;base64,${Buffer.from("hello").toString("base64")}`,
+    });
+    const form = mockFetch.mock.calls[0][1].body as FormData;
+    const file = form.get("document") as File;
+    expect(await file.text()).toBe("hello");
+  });
+
+  it.each([
+    "/tmp/cne322/zipout/CNE322_SolarTracker.zip",
+    "file:///tmp/cne322/zipout/CNE322_SolarTracker.zip",
+    "/home/claude/test.txt",
+    "C:\\Users\\agent\\report.zip",
+    "CNE322_SolarTracker.zip",
+    "zipout/CNE322_SolarTracker.zip",
+  ])("rejects local path %s fast with guidance and no Telegram call", async (path) => {
+    const mockFetch = okFetch();
+    await expect(client.call("sendDocument", { chat_id: 1, document: path }))
+      .rejects.toThrow(/local path/i);
+    await expect(client.call("sendDocument", { chat_id: 1, document: path }))
+      .rejects.toThrow(/base64|curl/);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("passes a file_id string through unchanged as JSON", async () => {
+    const mockFetch = okFetch();
+    await client.call("sendDocument", { chat_id: 1, document: "BQACAgIAAxkBAAI-file-id" });
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.document).toBe("BQACAgIAAxkBAAI-file-id");
+  });
+
+  it("rejects invalid base64 without calling Telegram", async () => {
+    const mockFetch = okFetch();
+    await expect(client.call("sendDocument", {
+      chat_id: 1, document: { base64: "not!base64!", filename: "x.zip" },
+    })).rejects.toThrow(/base64/i);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a base64 upload over the size cap without calling Telegram", async () => {
+    const small = new TelegramClient(makeConfig({ maxFileSize: 16 }));
+    const mockFetch = okFetch();
+    await expect(small.call("sendDocument", {
+      chat_id: 1,
+      document: { base64: Buffer.alloc(64).toString("base64"), filename: "big.zip" },
+    })).rejects.toThrow(/too large|exceeds|limit/i);
+    expect(mockFetch).not.toHaveBeenCalled();
+    small.destroy();
+  });
+});

@@ -57,3 +57,19 @@ describe("formats", () => {
     }
   });
 });
+
+describe("upload format topic", () => {
+  it("resolves local-file wording to the upload topic", () => {
+    for (const q of ["local file", "upload", "send_document", "base64", "file upload"]) {
+      expect(findFormat(q)?.topic, q).toBe("upload");
+    }
+  });
+
+  it("shows both the curl endpoint and raw base64 routes", () => {
+    const body = findFormat("local file")!.body;
+    expect(body).toContain("curl");
+    expect(body).toContain("/upload");
+    expect(body).toContain("document=@");
+    expect(body).toContain("base64");
+  });
+});
