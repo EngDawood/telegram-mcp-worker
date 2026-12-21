@@ -11,7 +11,7 @@
 
 </div>
 
-185/185 Bot API methods with Zod validation, token masking, tool annotations, and zero bloat (2 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 191 tools collapse to 8, saving ~99% of the context tokens the tool definitions used to take.
+185/185 Bot API methods with Zod validation, token masking, tool annotations, and zero bloat (3 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 191 tools collapse to 8, saving ~99% of the context tokens the tool definitions used to take.
 
 **Live deployment:** `https://telegram-mcp-worker.engdawood.workers.dev`
 
@@ -324,10 +324,12 @@ Telegram   ──POST /webhook───────▶ Worker ──▶ update w
   collapses into two meta-tools (`telegram_find` / `telegram_call`), plus
   `telegram_format`, `download_file`, `get_message_file` and the TRAIL tools
   — 8 tools in total on the live deployment.
-- **Telegram client.** A plain `fetch`-based Bot API client
-  (`src/telegram/telegram-client.ts`) with global and per-chat rate limiting, a
-  circuit breaker and retry with backoff. It also masks the bot token in
-  every response and error.
+- **Telegram client.** `src/telegram/telegram-client.ts` is the MCP-facing
+  facade (default chat, base64/`/upload` byte uploads, remote-URL streaming,
+  downloads, token masking) over the
+  [node-telegram-bot-api](https://github.com/yagop/node-telegram-bot-api)
+  transport (MIT), with global and per-chat rate limiting and a circuit
+  breaker around it.
 - **Configuration.** `loadConfig` in `src/core/config.ts` maps the Worker's
   secrets/vars (or environment variables in the stdio build) into one
   validated config object.

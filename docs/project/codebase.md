@@ -59,8 +59,8 @@ docs mirror in `docs/bot-api/`; any drift fails the audit.
 
 ## Telegram client
 
-`src/telegram/telegram-client.ts` is a plain `fetch` client for
-`api.telegram.org` with:
+`src/telegram/telegram-client.ts` is the MCP-facing facade over the
+node-telegram-bot-api transport (yagop, MIT) for `api.telegram.org`, with:
 
 - Rate limiting — global token bucket (default 30 req/s) plus a per-chat
   bucket (default 20 msg/min)

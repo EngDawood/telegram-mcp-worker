@@ -148,9 +148,10 @@ describe("get_message_file over /mcp", () => {
       const out = JSON.parse(body.result.content[0].text);
       expect(out.file_id).toBe("BIG");
       expect(out.kind).toBe("photo");
-      expect(calls[0]).toContain('"chat_id":"42"');
-      expect(calls[0]).toContain('"message_id":150');
-      expect(calls[1]).toContain('"message_id":77');
+      // Non-file calls go urlencoded through the transport now.
+      expect(calls[0]).toContain("chat_id=42");
+      expect(calls[0]).toContain("message_id=150");
+      expect(calls[1]).toContain("message_id=77");
 
       const file = await worker.fetch(new Request(out.url), env);
       expect(await file.text()).toBe("IMG");

@@ -16,6 +16,14 @@ function uploadRequest(form: FormData, token: string | null = "secret-token"): R
   return new Request("https://worker.example/upload", { method: "POST", headers, body: form });
 }
 
+/** A real Response carrying Telegram's { ok, result } envelope. */
+function ok(result: unknown): Response {
+  return new Response(JSON.stringify({ ok: true, result }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
 function zipForm(): FormData {
   const form = new FormData();
   form.set("chat_id", "-1004491533337");
@@ -28,9 +36,7 @@ describe("POST /upload (curl local-file endpoint)", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("forwards a curl-style multipart document upload to Telegram sendDocument", async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: { message_id: 321 } }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({ message_id: 321 })));
     vi.stubGlobal("fetch", mockFetch);
 
     const res = await worker.fetch(uploadRequest(zipForm()), ENV);
@@ -41,13 +47,13 @@ describe("POST /upload (curl local-file endpoint)", () => {
 
     const [url, init] = mockFetch.mock.calls[0];
     expect(String(url)).toContain("/sendDocument");
-    const form = init.body as FormData;
-    expect(form.get("chat_id")).toBe("-1004491533337");
-    expect(form.get("caption")).toBe("CNE 322 - Solar Tracker Lab Project");
-    const file = form.get("document") as File;
-    expect(file.name).toBe("CNE322_SolarTracker.zip");
-    expect(file.type).toBe("application/zip");
-    expect(await file.text()).toBe("PK fake zip");
+    expect(init.headers["content-type"]).toMatch(/^multipart\/form-data/);
+    const text = await new Response(init.body as BodyInit).text();
+    expect(text).toContain('name="chat_id"\r\n\r\n-1004491533337');
+    expect(text).toContain('name="caption"\r\n\r\nCNE 322 - Solar Tracker Lab Project');
+    expect(text).toContain('name="document"; filename="CNE322_SolarTracker.zip"');
+    expect(text).toContain("Content-Type: application/zip");
+    expect(text).toContain("PK fake zip");
   });
 
   it("rejects missing or wrong auth with 401 and no Telegram call", async () => {
@@ -61,9 +67,7 @@ describe("POST /upload (curl local-file endpoint)", () => {
   });
 
   it("accepts the x-api-key header form like /mcp does", async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: { message_id: 1 } }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({ message_id: 1 })));
     vi.stubGlobal("fetch", mockFetch);
     const req = new Request("https://worker.example/upload", {
       method: "POST", headers: { "x-api-key": "secret-token" }, body: zipForm(),
@@ -101,9 +105,7 @@ describe("POST /upload (curl local-file endpoint)", () => {
   });
 
   it("derives the method from the file field name", async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: { message_id: 2 } }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({ message_id: 2 })));
     vi.stubGlobal("fetch", mockFetch);
     const form = new FormData();
     form.set("chat_id", "1");

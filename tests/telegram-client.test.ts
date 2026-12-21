@@ -20,6 +20,42 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
   };
 }
 
+/** A real Response carrying Telegram's { ok, result } envelope. */
+function ok(result: unknown): Response {
+  return new Response(JSON.stringify({ ok: true, result }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function apiError(code: number, description: string, parameters?: object): Response {
+  return new Response(
+    JSON.stringify({ ok: false, error_code: code, description, parameters }),
+    { status: code, headers: { "content-type": "application/json" } }
+  );
+}
+
+/** Read a captured fetch body (urlencoded, multipart stream, or Blob) as text. */
+async function bodyText(init: { body?: unknown }): Promise<string> {
+  const body = init.body;
+  if (body instanceof URLSearchParams) return body.toString();
+  if (typeof body === "string") return body;
+  return new Response(body as BodyInit).text();
+}
+
+/** One part of a multipart body, by field name. */
+function formField(
+  text: string,
+  name: string
+): { filename?: string; contentType?: string; value: string } | null {
+  const match = new RegExp(
+    `name="${name}"(?:; filename="([^"]*)")?(?:\\r\\nContent-Type: ([^\\r]+))?\\r\\n\\r\\n([\\s\\S]*?)(?=\\r\\n--)`
+  ).exec(text);
+  return match
+    ? { filename: match[1], contentType: match[2], value: match[3] }
+    : null;
+}
+
 describe("TelegramClient", () => {
   let client: TelegramClient;
 
@@ -27,94 +63,102 @@ describe("TelegramClient", () => {
     client = new TelegramClient(makeConfig());
   });
 
+  afterEach(() => {
+    client.destroy();
+    vi.unstubAllGlobals();
+  });
+
   it("applies default chat_id", async () => {
     const clientWithDefault = new TelegramClient(makeConfig({ defaultChatId: "-100999" }));
-
-    // Mock fetch to capture the request
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: { message_id: 1 } }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({ message_id: 1 })));
     vi.stubGlobal("fetch", mockFetch);
 
     await clientWithDefault.call("sendMessage", { text: "hello" });
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.chat_id).toBe("-100999");
-
-    vi.unstubAllGlobals();
+    const body = new URLSearchParams(await bodyText(mockFetch.mock.calls[0][1]));
+    expect(body.get("chat_id")).toBe("-100999");
+    expect(body.get("text")).toBe("hello");
     clientWithDefault.destroy();
   });
 
   it("does not override explicit chat_id with default", async () => {
     const clientWithDefault = new TelegramClient(makeConfig({ defaultChatId: "-100999" }));
-
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: true }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok(true)));
     vi.stubGlobal("fetch", mockFetch);
 
     await clientWithDefault.call("sendMessage", { chat_id: 42, text: "hello" });
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.chat_id).toBe(42);
-
-    vi.unstubAllGlobals();
+    const body = new URLSearchParams(await bodyText(mockFetch.mock.calls[0][1]));
+    expect(body.get("chat_id")).toBe("42");
     clientWithDefault.destroy();
   });
 
-  it("throws TelegramApiError on API error", async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({
-        ok: false,
-        error_code: 400,
-        description: "Bad Request: chat not found",
-      }),
-    });
+  it("dispatches an arbitrary Bot API method by name", async () => {
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({ id: 5 })));
     vi.stubGlobal("fetch", mockFetch);
 
-    await expect(client.call("sendMessage", { chat_id: 1, text: "hi" }))
-      .rejects.toThrow(TelegramApiError);
+    const result = await client.call("getChat", { chat_id: "@somechannel" });
 
-    vi.unstubAllGlobals();
+    expect(result).toEqual({ id: 5 });
+    expect(String(mockFetch.mock.calls[0][0])).toBe(
+      "https://api.telegram.org/bot123:test-token/getChat"
+    );
+    const body = new URLSearchParams(await bodyText(mockFetch.mock.calls[0][1]));
+    expect(body.get("chat_id")).toBe("@somechannel");
+  });
+
+  it("throws TelegramApiError on API error, preserving statusCode and message format", async () => {
+    const mockFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(apiError(400, "Bad Request: chat not found"))
+      );
+    vi.stubGlobal("fetch", mockFetch);
+
+    const error = await client
+      .call("sendMessage", { chat_id: 1, text: "hi" })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelegramApiError);
+    expect((error as TelegramApiError).statusCode).toBe(400);
+    expect((error as Error).message).toBe("sendMessage: Bad Request: chat not found");
   });
 
   it("masks token in error messages", async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({
-        ok: false,
-        error_code: 400,
-        description: "Unauthorized: token 123:test-token is invalid",
-      }),
-    });
+    const mockFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(apiError(401, "Unauthorized: token 123:test-token is invalid"))
+      );
     vi.stubGlobal("fetch", mockFetch);
 
-    try {
-      await client.call("getMe", {});
-    } catch (e) {
-      expect((e as Error).message).not.toContain("123:test-token");
-      expect((e as Error).message).toContain("***");
-    }
+    const error = await client.call("getMe", {}).catch((e: unknown) => e);
+    expect((error as Error).message).not.toContain("123:test-token");
+    expect((error as Error).message).toContain("***");
+  });
 
-    vi.unstubAllGlobals();
+  it("masks token in network error messages", async () => {
+    const mockFetch = vi
+      .fn()
+      .mockRejectedValue(
+        new Error("fetch failed: https://api.telegram.org/bot123:test-token/getMe")
+      );
+    vi.stubGlobal("fetch", mockFetch);
+
+    const error = await client.call("getMe", {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelegramApiError);
+    expect((error as Error).message).not.toContain("123:test-token");
+    expect((error as Error).message).toContain("***");
   });
 
   it("retries on 429 with retry_after", async () => {
     let callCount = 0;
     const mockFetch = vi.fn().mockImplementation(() => {
       callCount++;
-      if (callCount === 1) {
-        return Promise.resolve({
-          json: () => Promise.resolve({
-            ok: false,
-            error_code: 429,
-            description: "Too Many Requests",
-            parameters: { retry_after: 0 }, // 0 seconds for fast test
-          }),
-        });
-      }
-      return Promise.resolve({
-        json: () => Promise.resolve({ ok: true, result: true }),
-      });
+      return Promise.resolve(
+        callCount === 1
+          ? apiError(429, "Too Many Requests", { retry_after: 0 })
+          : ok(true)
+      );
     });
     vi.stubGlobal("fetch", mockFetch);
 
@@ -122,63 +166,60 @@ describe("TelegramClient", () => {
     const result = await clientRetry.call("getMe", {});
     expect(result).toBe(true);
     expect(callCount).toBe(2);
+    clientRetry.destroy();
+  });
 
-    vi.unstubAllGlobals();
+  it("surfaces a 429 whose retry_after exceeds the cap instead of hanging", async () => {
+    const mockFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(apiError(429, "Too Many Requests", { retry_after: 3600 }))
+      );
+    vi.stubGlobal("fetch", mockFetch);
+
+    const clientRetry = new TelegramClient(makeConfig({ maxRetries: 3 }));
+    const error = await clientRetry.call("getMe", {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelegramApiError);
+    expect((error as TelegramApiError).statusCode).toBe(429);
+    expect((error as TelegramApiError).retryAfter).toBe(3600);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
     clientRetry.destroy();
   });
 
   it("does not retry on 4xx errors (except 429)", async () => {
-    let callCount = 0;
-    const mockFetch = vi.fn().mockImplementation(() => {
-      callCount++;
-      return Promise.resolve({
-        json: () => Promise.resolve({
-          ok: false,
-          error_code: 400,
-          description: "Bad Request: chat not found",
-        }),
-      });
-    });
+    const mockFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(apiError(400, "Bad Request: chat not found"))
+      );
     vi.stubGlobal("fetch", mockFetch);
 
     await expect(client.call("sendMessage", { chat_id: 1, text: "hi" }))
       .rejects.toThrow(TelegramApiError);
-    expect(callCount).toBe(1); // No retry on 400
-
-    vi.unstubAllGlobals();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it("applies default thread_id", async () => {
     const clientWithThread = new TelegramClient(makeConfig({ defaultThreadId: 42 }));
-
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: true }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok(true)));
     vi.stubGlobal("fetch", mockFetch);
 
     await clientWithThread.call("sendMessage", { chat_id: 1, text: "hello" });
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.message_thread_id).toBe(42);
-
-    vi.unstubAllGlobals();
+    const body = new URLSearchParams(await bodyText(mockFetch.mock.calls[0][1]));
+    expect(body.get("message_thread_id")).toBe("42");
     clientWithThread.destroy();
   });
 
   it("does not override explicit thread_id with default", async () => {
     const clientWithThread = new TelegramClient(makeConfig({ defaultThreadId: 42 }));
-
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: true }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok(true)));
     vi.stubGlobal("fetch", mockFetch);
 
     await clientWithThread.call("sendMessage", { chat_id: 1, text: "hello", message_thread_id: 99 });
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.message_thread_id).toBe(99);
-
-    vi.unstubAllGlobals();
+    const body = new URLSearchParams(await bodyText(mockFetch.mock.calls[0][1]));
+    expect(body.get("message_thread_id")).toBe("99");
     clientWithThread.destroy();
   });
 
@@ -189,9 +230,7 @@ describe("TelegramClient", () => {
     await writeFile(first, Buffer.from([0xff, 0xd8, 0xff]));
     await writeFile(second, Buffer.from([0xff, 0xd8, 0xff]));
 
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: [] }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok([])));
     vi.stubGlobal("fetch", mockFetch);
 
     await client.call("sendMediaGroup", {
@@ -202,14 +241,16 @@ describe("TelegramClient", () => {
       ],
     });
 
-    const form = mockFetch.mock.calls[0][1].body as FormData;
-    const media = JSON.parse(form.get("media") as string);
-    expect(media[0].media).toBe("attach://file0");
-    expect(media[1].media).toBe("attach://file1");
-    expect(form.get("file0")).toBeInstanceOf(Blob);
-    expect(form.get("file1")).toBeInstanceOf(Blob);
-
-    vi.unstubAllGlobals();
+    const text = await bodyText(mockFetch.mock.calls[0][1]);
+    const media = JSON.parse(formField(text, "media")!.value);
+    expect(media[0].media).toMatch(/^attach:\/\//);
+    expect(media[1].media).toMatch(/^attach:\/\//);
+    expect(media[0].media).not.toBe(media[1].media);
+    for (const entry of media) {
+      const part = formField(text, entry.media.replace("attach://", ""));
+      expect(part).not.toBeNull();
+      expect(part!.filename).toMatch(/^[ab]\.jpg$/);
+    }
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -220,9 +261,7 @@ describe("TelegramClient", () => {
     await writeFile(clip, Buffer.from([0x00, 0x00, 0x00, 0x18]));
     await writeFile(cover, Buffer.from([0xff, 0xd8, 0xff]));
 
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: {} }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({})));
     vi.stubGlobal("fetch", mockFetch);
 
     await client.call("sendRichMessage", {
@@ -233,15 +272,15 @@ describe("TelegramClient", () => {
       },
     });
 
-    const form = mockFetch.mock.calls[0][1].body as FormData;
-    const rich = JSON.parse(form.get("rich_message") as string);
+    const text = await bodyText(mockFetch.mock.calls[0][1]);
+    const rich = JSON.parse(formField(text, "rich_message")!.value);
     expect(rich.media[0].id).toBe("trailer");
-    expect(rich.media[0].media.media).toBe("attach://file0");
-    expect(rich.media[0].media.cover).toBe("attach://file1");
-    expect(form.get("file0")).toBeInstanceOf(Blob);
-    expect(form.get("file1")).toBeInstanceOf(Blob);
-
-    vi.unstubAllGlobals();
+    expect(rich.media[0].media.media).toMatch(/^attach:\/\//);
+    expect(rich.media[0].media.cover).toMatch(/^attach:\/\//);
+    expect(rich.media[0].media.media).not.toBe(rich.media[0].media.cover);
+    for (const ref of [rich.media[0].media.media, rich.media[0].media.cover]) {
+      expect(formField(text, ref.replace("attach://", ""))).not.toBeNull();
+    }
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -250,9 +289,7 @@ describe("TelegramClient", () => {
     const clip = join(dir, "clip.mp4");
     await writeFile(clip, Buffer.from([0x00, 0x00, 0x00, 0x18]));
 
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: {} }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({})));
     vi.stubGlobal("fetch", mockFetch);
 
     await client.call("sendRichMessage", {
@@ -263,18 +300,14 @@ describe("TelegramClient", () => {
       }),
     });
 
-    const form = mockFetch.mock.calls[0][1].body as FormData;
-    const rich = JSON.parse(form.get("rich_message") as string);
-    expect(rich.media[0].media.media).toBe("attach://file0");
-
-    vi.unstubAllGlobals();
+    const text = await bodyText(mockFetch.mock.calls[0][1]);
+    const rich = JSON.parse(formField(text, "rich_message")!.value);
+    expect(rich.media[0].media.media).toMatch(/^attach:\/\//);
     await rm(dir, { recursive: true, force: true });
   });
 
   it("accepts media passed as a JSON string", async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: [] }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok([])));
     vi.stubGlobal("fetch", mockFetch);
 
     await client.call("sendMediaGroup", {
@@ -282,11 +315,9 @@ describe("TelegramClient", () => {
       media: JSON.stringify([{ type: "photo", media: "AgACAgIAAxkBAAI-file-id" }]),
     });
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(Array.isArray(body.media)).toBe(true);
-    expect(body.media[0].media).toBe("AgACAgIAAxkBAAI-file-id");
-
-    vi.unstubAllGlobals();
+    const body = new URLSearchParams(await bodyText(mockFetch.mock.calls[0][1]));
+    const media = JSON.parse(body.get("media")!);
+    expect(media[0].media).toBe("AgACAgIAAxkBAAI-file-id");
   });
 
   it("uploads media URLs as multipart instead of letting Telegram fetch them", async () => {
@@ -294,13 +325,17 @@ describe("TelegramClient", () => {
     const videoBytes = Buffer.alloc(64, 7);
     const mockFetch = vi.fn().mockImplementation((url: string) => {
       if (String(url).startsWith("https://cdn.example.com/")) {
-        return Promise.resolve({
-          ok: true,
-          headers: new Headers({ "content-type": "video/mp4" }),
-          arrayBuffer: () => Promise.resolve(videoBytes.buffer.slice(0)),
-        });
+        return Promise.resolve(
+          new Response(videoBytes, {
+            status: 200,
+            headers: {
+              "content-type": "video/mp4",
+              "content-length": String(videoBytes.byteLength),
+            },
+          })
+        );
       }
-      return Promise.resolve({ json: () => Promise.resolve({ ok: true, result: { message_id: 7 } }) });
+      return Promise.resolve(ok({ message_id: 7 }));
     });
     vi.stubGlobal("fetch", mockFetch);
 
@@ -311,22 +346,24 @@ describe("TelegramClient", () => {
 
     expect(result).toEqual({ message_id: 7 });
     const apiCall = mockFetch.mock.calls.find((c) => String(c[0]).includes("api.telegram.org"))!;
-    expect(apiCall[1].body).toBeInstanceOf(FormData);
-    expect((apiCall[1].body as FormData).get("video")).toBeInstanceOf(Blob);
-
-    vi.unstubAllGlobals();
+    expect(apiCall[1].headers["content-type"]).toMatch(/^multipart\/form-data/);
+    const text = await bodyText(apiCall[1]);
+    const video = formField(text, "video");
+    expect(video).not.toBeNull();
+    expect(video!.filename).toBe("clip.mp4");
   });
 
   it("uploads every URL inside a media group", async () => {
     const mockFetch = vi.fn().mockImplementation((url: string) => {
       if (String(url).startsWith("https://cdn.example.com/")) {
-        return Promise.resolve({
-          ok: true,
-          headers: new Headers({ "content-type": "image/jpeg" }),
-          arrayBuffer: () => Promise.resolve(Buffer.alloc(8).buffer.slice(0)),
-        });
+        return Promise.resolve(
+          new Response(Buffer.alloc(8), {
+            status: 200,
+            headers: { "content-type": "image/jpeg", "content-length": "8" },
+          })
+        );
       }
-      return Promise.resolve({ json: () => Promise.resolve({ ok: true, result: [] }) });
+      return Promise.resolve(ok([]));
     });
     vi.stubGlobal("fetch", mockFetch);
 
@@ -339,19 +376,22 @@ describe("TelegramClient", () => {
     });
 
     const apiCall = mockFetch.mock.calls.find((c) => String(c[0]).includes("api.telegram.org"))!;
-    const form = apiCall[1].body as FormData;
-    const media = JSON.parse(form.get("media") as string);
-    expect(media.map((m: { media: string }) => m.media)).toEqual(["attach://file0", "attach://file1"]);
-
-    vi.unstubAllGlobals();
+    const text = await bodyText(apiCall[1]);
+    const media = JSON.parse(formField(text, "media")!.value);
+    expect(media[0].media).toMatch(/^attach:\/\//);
+    expect(media[1].media).toMatch(/^attach:\/\//);
+    expect(media[0].media).not.toBe(media[1].media);
+    for (const entry of media) {
+      expect(formField(text, entry.media.replace("attach://", ""))).not.toBeNull();
+    }
   });
 
   it("reports an unreachable link instead of hiding it", async () => {
     const mockFetch = vi.fn().mockImplementation((url: string) => {
       if (String(url).startsWith("https://cdn.example.com/")) {
-        return Promise.resolve({ ok: false, status: 403, headers: new Headers() });
+        return Promise.resolve(new Response("forbidden", { status: 403 }));
       }
-      return Promise.resolve({ json: () => Promise.resolve({ ok: true, result: {} }) });
+      return Promise.resolve(ok({}));
     });
     vi.stubGlobal("fetch", mockFetch);
 
@@ -359,33 +399,55 @@ describe("TelegramClient", () => {
       .rejects.toThrow(/HTTP 403/);
     // Nothing was sent to Telegram — the failure is surfaced, not papered over.
     expect(mockFetch.mock.calls.some((c) => String(c[0]).includes("api.telegram.org"))).toBe(false);
+  });
 
-    vi.unstubAllGlobals();
+  it("preserves the HTTP status when the streaming re-fetch fails", async () => {
+    let cdnCalls = 0;
+    const mockFetch = vi.fn().mockImplementation(async (url: string, init?: { body?: unknown }) => {
+      if (String(url).startsWith("https://cdn.example.com/")) {
+        cdnCalls++;
+        // Preflight succeeds; the upload stream's re-fetch is refused.
+        return Promise.resolve(
+          cdnCalls === 1
+            ? new Response(Buffer.alloc(8), {
+                status: 200,
+                headers: { "content-type": "video/mp4", "content-length": "8" },
+              })
+            : new Response("forbidden", { status: 403 })
+        );
+      }
+      // A real fetch consumes the upload stream; do the same so its error surfaces.
+      await new Response(init?.body as BodyInit).text();
+      return ok({});
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const error = await client
+      .call("sendVideo", { chat_id: 1, video: "https://cdn.example.com/clip.mp4" })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelegramApiError);
+    expect((error as TelegramApiError).statusCode).toBe(403);
   });
 
   it("reports a file over the upload limit with its real size", async () => {
     const small = new TelegramClient(makeConfig({ maxFileSize: 32 }));
     const mockFetch = vi.fn().mockImplementation((url: string) => {
       if (String(url).startsWith("https://cdn.example.com/")) {
-        return Promise.resolve({
-          ok: true,
-          headers: new Headers({ "content-type": "video/mp4" }),
-          arrayBuffer: () => Promise.resolve(Buffer.alloc(1024).buffer.slice(0)),
-        });
+        return Promise.resolve(
+          new Response(Buffer.alloc(1024), {
+            status: 200,
+            headers: { "content-type": "video/mp4", "content-length": "1024" },
+          })
+        );
       }
-      return Promise.resolve({ json: () => Promise.resolve({ ok: true, result: {} }) });
+      return Promise.resolve(ok({}));
     });
     vi.stubGlobal("fetch", mockFetch);
 
     await expect(small.call("sendVideo", { chat_id: 1, video: "https://cdn.example.com/big.mp4" }))
       .rejects.toThrow(/Telegram accepts at most/);
-
-    vi.unstubAllGlobals();
+    expect(mockFetch.mock.calls.some((c) => String(c[0]).includes("api.telegram.org"))).toBe(false);
     small.destroy();
-  });
-
-  afterEach(() => {
-    client.destroy();
   });
 });
 
@@ -395,9 +457,7 @@ describe("byte uploads and local paths", () => {
   afterEach(() => { client.destroy(); vi.unstubAllGlobals(); });
 
   function okFetch() {
-    const mockFetch = vi.fn().mockResolvedValue({
-      json: () => Promise.resolve({ ok: true, result: { message_id: 9 } }),
-    });
+    const mockFetch = vi.fn().mockImplementation(() => Promise.resolve(ok({ message_id: 9 })));
     vi.stubGlobal("fetch", mockFetch);
     return mockFetch;
   }
@@ -410,15 +470,13 @@ describe("byte uploads and local paths", () => {
       caption: "CNE 322 - Solar Tracker Lab Project",
       document: { base64: bytes.toString("base64"), filename: "CNE322_SolarTracker.zip", content_type: "application/zip" },
     });
-    const form = mockFetch.mock.calls[0][1].body as FormData;
-    expect(form).toBeInstanceOf(FormData);
-    expect(form.get("chat_id")).toBe("-1004491533337");
-    expect(form.get("caption")).toBe("CNE 322 - Solar Tracker Lab Project");
-    const file = form.get("document") as File;
-    expect(file).toBeInstanceOf(Blob);
-    expect(file.name).toBe("CNE322_SolarTracker.zip");
-    expect(file.type).toBe("application/zip");
-    expect(Buffer.from(await file.arrayBuffer())).toEqual(bytes);
+    const text = await bodyText(mockFetch.mock.calls[0][1]);
+    expect(formField(text, "chat_id")!.value).toBe("-1004491533337");
+    expect(formField(text, "caption")!.value).toBe("CNE 322 - Solar Tracker Lab Project");
+    const file = formField(text, "document")!;
+    expect(file.filename).toBe("CNE322_SolarTracker.zip");
+    expect(file.contentType).toBe("application/zip");
+    expect(file.value).toContain("fake zip bytes");
   });
 
   it("uploads base64 inside sendMediaGroup via attach://", async () => {
@@ -427,11 +485,12 @@ describe("byte uploads and local paths", () => {
       chat_id: 1,
       media: [{ type: "document", media: { base64: Buffer.from("hi").toString("base64"), filename: "a.txt" } }],
     });
-    const form = mockFetch.mock.calls[0][1].body as FormData;
-    const media = JSON.parse(form.get("media") as string);
+    const text = await bodyText(mockFetch.mock.calls[0][1]);
+    const media = JSON.parse(formField(text, "media")!.value);
     expect(media[0].media).toMatch(/^attach:\/\//);
-    const name = media[0].media.replace("attach://", "");
-    expect(form.get(name)).toBeInstanceOf(Blob);
+    const part = formField(text, media[0].media.replace("attach://", ""))!;
+    expect(part.filename).toBe("a.txt");
+    expect(part.value).toBe("hi");
   });
 
   it("accepts a data: URI as an upload", async () => {
@@ -440,9 +499,30 @@ describe("byte uploads and local paths", () => {
       chat_id: 1,
       document: `data:text/plain;base64,${Buffer.from("hello").toString("base64")}`,
     });
-    const form = mockFetch.mock.calls[0][1].body as FormData;
-    const file = form.get("document") as File;
-    expect(await file.text()).toBe("hello");
+    const text = await bodyText(mockFetch.mock.calls[0][1]);
+    expect(formField(text, "document")!.value).toBe("hello");
+  });
+
+  it("uploads /upload attachments as multipart parts keyed by field name", async () => {
+    const mockFetch = okFetch();
+    const attachments = new Map([
+      ["document", { blob: new Blob(["zip-bytes"], { type: "application/zip" }), filename: "report.zip" }],
+      ["thumbnail", { blob: new Blob(["thumb"], { type: "image/jpeg" }), filename: "thumb.jpg" }],
+    ]);
+    const result = await client.uploadWithAttachments(
+      "sendDocument",
+      { chat_id: 1, caption: "via curl" },
+      attachments
+    );
+    expect(result).toEqual({ message_id: 9 });
+    expect(String(mockFetch.mock.calls[0][0])).toContain("/sendDocument");
+    const text = await bodyText(mockFetch.mock.calls[0][1]);
+    expect(formField(text, "caption")!.value).toBe("via curl");
+    const document = formField(text, "document")!;
+    expect(document.filename).toBe("report.zip");
+    expect(document.contentType).toBe("application/zip");
+    expect(document.value).toBe("zip-bytes");
+    expect(formField(text, "thumbnail")!.value).toBe("thumb");
   });
 
   it.each([
@@ -461,11 +541,11 @@ describe("byte uploads and local paths", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("passes a file_id string through unchanged as JSON", async () => {
+  it("passes a file_id string through unchanged", async () => {
     const mockFetch = okFetch();
     await client.call("sendDocument", { chat_id: 1, document: "BQACAgIAAxkBAAI-file-id" });
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.document).toBe("BQACAgIAAxkBAAI-file-id");
+    const body = new URLSearchParams(await bodyText(mockFetch.mock.calls[0][1]));
+    expect(body.get("document")).toBe("BQACAgIAAxkBAAI-file-id");
   });
 
   it("rejects invalid base64 without calling Telegram", async () => {
