@@ -227,7 +227,7 @@ export class TelegramClient {
       // the transient attempt count and makes 429 one attempt shorter. A 429
       // asking to wait over the cap now surfaces immediately (retryAfter intact)
       // instead of hanging the agent for the full flood-wait.
-      maxRetries: Math.max(0, config.maxRetries - 1),
+      maxRetries: Number.isFinite(config.maxRetries) ? Math.max(0, config.maxRetries - 1) : 0,
       retryBackoffMs: RETRY_BACKOFF_MS,
       maxRetryAfterMs: MAX_RETRY_AFTER_MS,
     });
@@ -441,7 +441,7 @@ export class TelegramClient {
     for (const target of this.collectRemoteUrls(params)) {
       let response: Response;
       try {
-        response = await fetch(target.url, { redirect: "follow" });
+        response = await fetch(target.url, { redirect: "follow", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       } catch (error) {
         throw new TelegramApiError(
           `Could not download ${target.url}: ${(error as Error).message}. The link must be directly reachable from this machine.`,
