@@ -10,7 +10,7 @@ interface. For internals see [codebase.md](codebase.md).
 | URL | `https://telegram-mcp-worker.dawod.workers.dev/mcp` |
 | Transport | Streamable HTTP, stateless, JSON responses |
 | Auth | `Authorization: Bearer <MCP_AUTH_TOKEN>` (401 when missing/wrong) |
-| Tools | 193 — the 185 Bot API methods plus `telegram_format`, `download_file`, `get_message_file`, `get_upload_link`, `list_chats` and 3 TRAIL tools |
+| Tools | 195 — the 185 Bot API methods plus `telegram_format`, `download_file`, `get_message_file`, `get_upload_link`, `list_chats`, `telegraph_read`, `telegraph_write` and 3 TRAIL tools |
 
 Client config (`.mcp.json`):
 

@@ -104,6 +104,7 @@ secrets/vars in the Worker build, process env in the stdio build.
 
 | Name | Required | Purpose |
 |------|:---:|---------|
+| `TELEGRAPH_ACCESS_TOKEN` | No | Existing Telegraph account; without it one is created and kept in `FILES` |
 | `FILES` | No | R2 bucket for files fetched by `download_file` / `get_message_file`; see `src/core/file-store.ts` |
 
 ## Webhook receiver

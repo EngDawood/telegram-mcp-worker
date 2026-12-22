@@ -8,6 +8,8 @@ import { TelegramClient, TelegramApiError } from "../telegram/telegram-client.js
 import { MethodDef, buildZodSchema } from "./method-registry.js";
 import { allMethods, searchMethods, findMethodByApiName, findMethodByToolName } from "./methods/index.js";
 import { CircuitOpenError } from "../core/circuit-breaker.js";
+import { registerTelegraphTools } from "./telegraph-tools.js";
+import { TelegraphClient, TokenSource, configuredToken } from "../telegraph/client.js";
 import { FORMATS, findFormat, formatIndex } from "./formats.js";
 import { Trail } from "../trail/trail.js";
 import { FileTrailStorage, TrailStorage, UnavailableTrailStorage } from "../trail/trail-storage.js";
@@ -24,6 +26,8 @@ export interface ServerOptions {
   chatStore?: ChatStore;
   /** Where the TRAIL log is kept; a local file when omitted. */
   trailStorage?: TrailStorage;
+  /** Where the Telegraph token comes from when none is configured. */
+  telegraphToken?: TokenSource;
   /** Turns a ticket into a token-free upload URL; enables get_upload_link. */
   createUploadLink?: (ticket: UploadTicket) => Promise<string>;
 }
@@ -70,6 +74,9 @@ export function buildServer(
   registerFormatTool(server);
   trailInstance = registerTrailTools(server, options);
   registerDownloadTools(server, client, config, options);
+  registerTelegraphTools(server, new TelegraphClient(
+    (!config.telegraphToken && options.telegraphToken) || configuredToken(config.telegraphToken)
+  ));
   if (options.createUploadLink) registerUploadLinkTool(server, config, options.createUploadLink);
   if (options.chatStore) registerListChatsTool(server, client, config, options.chatStore);
 

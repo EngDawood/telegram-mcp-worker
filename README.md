@@ -11,7 +11,7 @@
 
 </div>
 
-185/185 Bot API methods with Zod validation, token masking, tool annotations, and zero bloat (2 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 193 tools collapse to 10, saving ~99% of the context tokens the tool definitions used to take.
+185/185 Bot API methods with Zod validation, token masking, tool annotations, and zero bloat (3 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 195 tools collapse to 12, saving ~99% of the context tokens the tool definitions used to take.
 
 **Live deployment:** `https://telegram-mcp-worker.engdawood.workers.dev`
 
@@ -68,10 +68,10 @@ Point any MCP client at the hosted endpoint:
 
 The live deployment runs in meta-mode (`TELEGRAM_META_MODE=true` in
 `wrangler.toml` under `[vars]`). Instead of one MCP tool per Bot API method
-(193 tools, each carrying its full input schema), the server exposes only 10
+(195 tools, each carrying its full input schema), the server exposes only 12
 tools — `telegram_find`, `telegram_call`, `telegram_format`,
-`download_file`, `get_message_file`, `get_upload_link`, `list_chats` and the
-TRAIL tools (`get_trail`,
+`download_file`, `get_message_file`, `get_upload_link`, `list_chats`,
+`telegraph_read`, `telegraph_write` and the TRAIL tools (`get_trail`,
 `mark_trail`, `get_trail_stats`) — which saves ~99% of the context tokens
 the tool definitions used to take. The full Bot API is still available
 through the two meta-tools:
@@ -86,7 +86,7 @@ through the two meta-tools:
 To enable it on your own deployment, set `TELEGRAM_META_MODE` to `"true"`
 as a plain Variable (not a Secret) — in `wrangler.toml` under `[vars]` or in
 the dashboard under Settings → Variables — and redeploy. Remove it (or set
-it to `"false"`) to go back to the standard 193-tool mode.
+it to `"false"`) to go back to the standard 195-tool mode.
 
 ## Claude plugin
 
@@ -289,6 +289,21 @@ bucket these tools return an error. To log a post as it is sent, add
 `"_trail": {"content_id": "...", "requester": "..."}` to the `telegram_call`
 params.
 
+## Telegraph pages
+
+`telegraph_read` returns any public telegra.ph page as Markdown;
+`telegraph_write` creates a page from Markdown or replaces one it created. This
+is [Telegraph's own API](https://telegra.ph/api), not the Bot API.
+
+No setup is needed when the `FILES` bucket is bound: the first write creates a
+Telegraph account and keeps its token there as `telegraph/token`. Keep that
+object, because without it those pages can no longer be edited. To use an
+account you already have, set its token instead:
+`wrangler secret put TELEGRAPH_ACCESS_TOKEN`.
+
+Pages are public and cannot be deleted, only overwritten. A page holds 64 KB,
+and images must be https URLs.
+
 ## Temporary file storage
 
 `download_file` and `get_message_file` need somewhere to put the file. On
@@ -347,10 +362,10 @@ Telegram   ──POST /webhook───────▶ Worker ──▶ update w
 - **Declarative tool registry.** All 185 Bot API methods are defined as
   data — name, Bot API endpoint, Zod input schema — and served by one
   generic handler, alongside the `telegram_format` helper, `download_file`,
-  `get_message_file`, `get_upload_link`, `list_chats` and the TRAIL tools. With `TELEGRAM_META_MODE=true` the registry
+  `get_message_file`, `get_upload_link`, `list_chats`, the Telegraph tools and the TRAIL tools. With `TELEGRAM_META_MODE=true` the registry
   collapses into two meta-tools (`telegram_find` / `telegram_call`), plus
   `telegram_format`, `download_file`, `get_message_file`, `get_upload_link`,
-  `list_chats` and the TRAIL tools — 10 tools in total on the live deployment.
+  `list_chats`, `telegraph_read`, `telegraph_write` and the TRAIL tools — 12 tools in total on the live deployment.
 - **Telegram client.** A plain `fetch`-based Bot API client
   (`src/telegram/telegram-client.ts`) with global and per-chat rate limiting, a
   circuit breaker and retry with backoff. It also masks the bot token in
@@ -368,6 +383,7 @@ Telegram   ──POST /webhook───────▶ Worker ──▶ update w
 | `src/mcp/` | MCP server: `server.ts`, `method-registry.ts`, `formats.ts`, `methods/` |
 | `src/telegram/` | `telegram-client.ts`, the Bot API client |
 | `src/core/` | `config.ts`, `rate-limiter.ts`, `circuit-breaker.ts` |
+| `src/telegraph/` | Telegraph (telegra.ph) client and Markdown conversion |
 | `src/trail/` | TRAIL protocol: `trail.ts`, `trail-storage.ts` (file or R2), `post-log.ts` |
 | `src/index.ts` | Original stdio entry point |
 | `src/config.ts` | Environment/secrets loading and tuning knobs |

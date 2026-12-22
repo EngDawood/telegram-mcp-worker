@@ -19,6 +19,8 @@ token lives on the server: never ask the user for it.
 | Learn the shape of rich posts, albums, buttons, polls | `telegram_format` |
 | Download a file by `file_id` | `download_file` |
 | Download the file in an existing message | `get_message_file` |
+| Read a telegra.ph page | `telegraph_read` |
+| Publish or edit a telegra.ph page | `telegraph_write` |
 | Record or check what was already posted | `mark_trail`, `get_trail`, `get_trail_stats` |
 
 If a tool is missing from the server, the deployment is older than this skill.
@@ -47,6 +49,15 @@ channel.** Always pass it when the user named a destination.
 
 Posts are visible to subscribers at once. Post to a channel only when the user
 asked for it, and do not send test messages there.
+
+## Telegraph pages
+
+`telegraph_write` turns Markdown into a public telegra.ph page and returns its
+URL; send that URL with `sendMessage` to post it. Pages cannot be deleted, so
+publish one only when the user asked for it. To edit, read the page with
+`telegraph_read`, change the Markdown, and write the whole body back with
+`page` set. Only pages this server created can be edited. For a long post
+inside Telegram, prefer `sendRichMessage`.
 
 ## Send a file
 

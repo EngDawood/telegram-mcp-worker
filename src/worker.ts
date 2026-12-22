@@ -42,6 +42,7 @@ import { TelegramClient, TelegramApiError, FileAttachment } from "./telegram/tel
 import { R2BucketLike, R2FileStore, parseTtl, serveStoredFile } from "./core/file-store.js";
 import { R2ChatStore, chatFromUpdate } from "./core/chat-store.js";
 import { R2TrailStorage } from "./trail/trail-storage.js";
+import { r2Token } from "./telegraph/client.js";
 import { UploadTicket, signUploadTicket, verifyUploadTicket } from "./core/upload-ticket.js";
 
 export interface Env {
@@ -337,6 +338,7 @@ export default {
       noLocalFs: true,
       chatStore: env.FILES ? new R2ChatStore(env.FILES) : undefined,
       trailStorage: env.FILES ? new R2TrailStorage(env.FILES) : undefined,
+      telegraphToken: env.FILES ? r2Token(env.FILES) : undefined,
       createUploadLink: secret
         ? async (ticket) => `${url.origin}/upload?ticket=${await signUploadTicket(ticket, secret)}`
         : undefined,
