@@ -6,13 +6,12 @@
  *
  * Usage:
  *   import { Trail } from "./trail";
- *   const trail = new Trail("./data", "my-mcp-server");
+ *   const trail = new Trail(new FileTrailStorage("./data/trail.jsonl"), "my-mcp-server");
  *   await trail.append("civitai:image:12345", "posted", "daily-post", { details: { platform: "telegram" } });
  *   const { entries, total } = await trail.query({ content_id: "civitai:image:12345" });
  */
 
-import { readFile, appendFile, mkdir, access } from "fs/promises";
-import { join, dirname } from "path";
+import type { TrailStorage } from "./trail-storage.js";
 
 export interface TrailEntry {
   version: number;
@@ -110,16 +109,14 @@ function matchContentId(filter: string, entryId: string): boolean {
 }
 
 export class Trail {
-  private static readonly FILENAME = "trail.jsonl";
   private static readonly VERSION = 2;
-  private readonly filePath: string;
+  private readonly storage: TrailStorage;
   private readonly serverName?: string;
   private readonly _mutex = new Mutex();
 
-  constructor(dataDir: string, server?: string) {
-    this.filePath = join(dataDir, Trail.FILENAME);
+  constructor(storage: TrailStorage, server?: string) {
+    this.storage = storage;
     this.serverName = server;
-    mkdir(dirname(this.filePath), { recursive: true }).catch(() => {});
   }
 
   /**
@@ -149,7 +146,7 @@ export class Trail {
 
     await this._mutex.acquire();
     try {
-      await appendFile(this.filePath, JSON.stringify(entry) + "\n", "utf-8");
+      await this.storage.append(JSON.stringify(entry));
     } finally {
       this._mutex.release();
     }
@@ -170,16 +167,11 @@ export class Trail {
       offset = 0,
     } = q;
 
-    const fileExists = await access(this.filePath)
-      .then(() => true)
-      .catch(() => false);
-    if (!fileExists) return { entries: [], total: 0 };
-
     const actionSet = action
       ? new Set(Array.isArray(action) ? action : [action])
       : null;
 
-    const data = await readFile(this.filePath, "utf-8");
+    const data = await this.storage.read();
     const lines = data.split("\n").filter(Boolean);
     const matched: TrailEntry[] = [];
 

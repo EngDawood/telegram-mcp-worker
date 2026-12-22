@@ -24,6 +24,8 @@ export interface Config {
   maxFileSize: number;
   /** Run in meta-mode with 2 tools instead of all (default: false) */
   metaMode: boolean;
+  /** Existing Telegraph account token (optional) */
+  telegraphToken?: string;
 }
 
 export function loadConfig(source: Record<string, string | undefined> = process.env): Config {
@@ -50,5 +52,6 @@ export function loadConfig(source: Record<string, string | undefined> = process.
     allowedUploadDirs: uploadDirs ? uploadDirs.split(",").map((d) => d.trim()) : [],
     maxFileSize: parseInt(source.TELEGRAM_MAX_FILE_SIZE || String(50 * 1024 * 1024), 10),
     metaMode: source.TELEGRAM_META_MODE === "true",
+    telegraphToken: source.TELEGRAPH_ACCESS_TOKEN || undefined,
   };
 }

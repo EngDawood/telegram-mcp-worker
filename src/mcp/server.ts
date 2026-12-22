@@ -6,11 +6,14 @@ import { fileURLToPath } from "url";
 import { Config } from "../core/config.js";
 import { TelegramClient, TelegramApiError } from "../telegram/telegram-client.js";
 import { MethodDef, buildZodSchema } from "./method-registry.js";
-import { allMethods, searchMethods, findMethodByApiName } from "./methods/index.js";
+import { allMethods, searchMethods, findMethodByApiName, findMethodByToolName } from "./methods/index.js";
 import { CircuitOpenError } from "../core/circuit-breaker.js";
+import { registerTelegraphTools } from "./telegraph-tools.js";
+import { TelegraphClient, TokenSource, configuredToken } from "../telegraph/client.js";
 import { FORMATS, findFormat, formatIndex } from "./formats.js";
 import { Trail } from "../trail/trail.js";
-import { FileStore } from "../core/file-store.js";
+import { FileTrailStorage, TrailStorage, UnavailableTrailStorage } from "../trail/trail-storage.js";
+import { FileStore, sanitizeFileName } from "../core/file-store.js";
 import { ChatStore, KnownChat } from "../core/chat-store.js";
 import { UploadTicket, UPLOAD_TICKET_TTL_SECONDS } from "../core/upload-ticket.js";
 
@@ -21,6 +24,10 @@ export interface ServerOptions {
   noLocalFs?: boolean;
   /** Chats the bot has been seen in; enables list_chats. */
   chatStore?: ChatStore;
+  /** Where the TRAIL log is kept; a local file when omitted. */
+  trailStorage?: TrailStorage;
+  /** Where the Telegraph token comes from when none is configured. */
+  telegraphToken?: TokenSource;
   /** Turns a ticket into a token-free upload URL; enables get_upload_link. */
   createUploadLink?: (ticket: UploadTicket) => Promise<string>;
 }
@@ -65,8 +72,11 @@ export function buildServer(
   }
 
   registerFormatTool(server);
-  trailInstance = registerTrailTools(server);
+  trailInstance = registerTrailTools(server, options);
   registerDownloadTools(server, client, config, options);
+  registerTelegraphTools(server, new TelegraphClient(
+    (!config.telegraphToken && options.telegraphToken) || configuredToken(config.telegraphToken)
+  ));
   if (options.createUploadLink) registerUploadLinkTool(server, config, options.createUploadLink);
   if (options.chatStore) registerListChatsTool(server, client, config, options.chatStore);
 
@@ -109,12 +119,16 @@ function registerAllTools(server: McpServer, client: TelegramClient, config: Con
 
 // ─── Meta Mode ──────────────────────────────────────────────────────────
 
+/** Descriptions name sibling tools (send_photo); telegram_call only takes sendPhoto. */
+const withApiNames = (text: string): string =>
+  text.replace(/\b[a-z]+(?:_[a-z]+)+\b/g, (name) => findMethodByToolName(name)?.apiMethod ?? name);
+
 function registerMetaTools(server: McpServer, client: TelegramClient, config: Config, hasUploadLink: boolean): void {
   server.tool(
     "telegram_find",
-    "Search Telegram Bot API methods by keyword. Returns matching methods with their parameters. Use this to discover available methods before calling them.",
+    "Search Telegram Bot API methods by keyword. Returns matching methods with their parameters; pass the method name to telegram_call. Use this to discover available methods before calling them.",
     {
-      query: z.string().optional().describe("Search keyword (e.g. 'send photo', 'ban', 'poll', 'sticker')"),
+      query: z.string().optional().describe("Search words, all must match (e.g. 'send photo', 'ban', 'poll', 'sticker')"),
       category: z.string().optional().describe("Filter by category: messages, media, polls, chat, members, invite, forum, stickers, inline, payments, business, stories, gifts, games, bot, updates, editing, forwarding, managed_bots, passport, other"),
     },
     async (params) => {
@@ -125,7 +139,7 @@ function registerMetaTools(server: McpServer, client: TelegramClient, config: Co
       }
 
       if (results.length === 0) {
-        return { content: [{ type: "text" as const, text: "No methods found. Try a different keyword." }] };
+        return { content: [{ type: "text" as const, text: "No methods found. Every word must match; try fewer or different words." }] };
       }
 
       const text = results
@@ -134,8 +148,8 @@ function registerMetaTools(server: McpServer, client: TelegramClient, config: Co
           const required = m.params.filter((p) => p.required).map((p) => p.name);
           const optional = m.params.filter((p) => !p.required).map((p) => p.name).slice(0, 5);
           return [
-            `**${m.apiMethod}** (tool: ${m.toolName}) [${m.category}]`,
-            `  ${m.description}`,
+            `**${m.apiMethod}** [${m.category}]`,
+            `  ${withApiNames(m.description)}`,
             `  Required: ${required.join(", ") || "none"}`,
             `  Optional: ${optional.join(", ")}${m.params.filter((p) => !p.required).length > 5 ? " ..." : ""}`,
             `  Returns: ${m.returns}`,
@@ -160,7 +174,8 @@ function registerMetaTools(server: McpServer, client: TelegramClient, config: Co
           "File fields here take an https URL, a file_id, or, for files under about 10 KB when you have no shell, " +
           "{\"base64\": \"...\", \"filename\": \"...\"}."
         : "File fields take an https URL, a file_id, or a local path when this server runs on the same machine. " +
-          "See telegram_format topic 'upload'."),
+          "See telegram_format topic 'upload'.") +
+      " To log a post in TRAIL, add _trail: {content_id, requester} to params.",
     {
       method: z.string().describe("API method name (e.g. sendMessage, banChatMember)"),
       params: z.record(z.unknown()).optional().describe("Method parameters as JSON object"),
@@ -234,15 +249,14 @@ function registerFormatTool(server: McpServer): void {
 
 // ─── TRAIL ─────────────────────────────────────────────────────────────
 
-function registerTrailTools(server: McpServer): Trail {
-  let dataDir: string;
-  try {
-    dataDir = join(dirname(fileURLToPath(import.meta.url)), "..", "data");
-  } catch {
-    // Non-file module URLs (e.g. bundled Workers) have no on-disk data dir.
-    dataDir = "/tmp/telegram-api-mcp-data";
-  }
-  const trail = new Trail(dataDir, "telegram-mcp");
+function defaultTrailStorage(options: ServerOptions): TrailStorage {
+  // A Worker's filesystem is wiped between requests; never log to it.
+  if (options.noLocalFs) return new UnavailableTrailStorage();
+  return new FileTrailStorage(join(dirname(fileURLToPath(import.meta.url)), "..", "data", "trail.jsonl"));
+}
+
+function registerTrailTools(server: McpServer, options: ServerOptions): Trail {
+  const trail = new Trail(options.trailStorage ?? defaultTrailStorage(options), "telegram-mcp");
 
   server.tool(
     "get_trail",
@@ -385,6 +399,14 @@ function registerDownloadTools(
     ? `${process.env.USERPROFILE || "C:\\Users\\user"}\\Downloads\\telegram-mcp`
     : `${process.env.HOME || "/tmp"}/telegram-mcp-downloads`);
 
+  /** The caller's name if given, keeping Telegram's extension when it has none. */
+  const pickName = (preferred: string | undefined, telegramName: string): string => {
+    if (!preferred) return telegramName;
+    const name = sanitizeFileName(preferred);
+    const ext = /\.\w+$/.exec(telegramName)?.[0] ?? "";
+    return /\.\w+$/.test(name) ? name : name + ext;
+  };
+
   /** Fetch a file and put it wherever this runtime can keep it. */
   const download = async (
     fileId: string,
@@ -393,7 +415,7 @@ function registerDownloadTools(
   ): Promise<Record<string, unknown>> => {
     if (options.fileStore) {
       const { fileName, data } = await client.fetchFile(fileId);
-      const stored = await options.fileStore.save(preferredName || fileName, data);
+      const stored = await options.fileStore.save(pickName(preferredName, fileName), data);
       return {
         url: stored.url,
         expires_at: stored.expiresAt,
@@ -402,7 +424,7 @@ function registerDownloadTools(
       };
     }
     if (options.noLocalFs) throw new Error(NO_STORAGE_MESSAGE);
-    return { path: await client.downloadFile(fileId, destDir || defaultDir) };
+    return { path: await client.downloadFile(fileId, destDir || defaultDir, (name) => pickName(preferredName, name)) };
   };
 
   const where = options.fileStore
@@ -415,11 +437,12 @@ function registerDownloadTools(
     {
       file_id: z.string().describe("File ID from a message (photo[-1].file_id, document.file_id, video.file_id, etc.)"),
       dest_dir: z.string().optional().describe(`Directory to save to (default: ${defaultDir}); ignored when files go to temporary storage`),
+      filename: z.string().optional().describe("Name to save it under, e.g. the message's document.file_name. Telegram's own name is generic (file_61.docx)."),
     },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     async (params) => {
       try {
-        const result = await download(params.file_id, params.dest_dir);
+        const result = await download(params.file_id, params.dest_dir, params.filename);
         const text = result.path
           ? `Downloaded to: ${result.path}`
           : JSON.stringify(result, null, 2);
@@ -504,7 +527,7 @@ function registerDownloadTools(
 
         if (params.download !== false) {
           try {
-            Object.assign(result, await download(media.fileId, undefined, media.fileName));
+            Object.assign(result, await download(media.fileId, undefined, options.fileStore && media.fileName));
           } catch (error) {
             // The file_id is still worth returning.
             result.download_error = (error as Error).message;
@@ -650,7 +673,7 @@ async function executeMethod(
     };
   }
 
-  return callTelegram(client, method, parseResult.data as Record<string, unknown>);
+  return callTelegram(client, method, parseResult.data as Record<string, unknown>, params._trail);
 }
 
 /** Methods that produce posts/messages worth logging. */
@@ -667,33 +690,41 @@ const LOGGED_METHODS = new Set([
 async function callTelegram(
   client: TelegramClient,
   method: MethodDef,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
+  /** The caller's _trail object. Separate, because validation strips it from params. */
+  trailInput?: unknown
 ): Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
   try {
     const result = await client.call(method.apiMethod, params);
+    let trailNote = "";
 
     // Auto-log send/forward/copy/post calls
     if (LOGGED_METHODS.has(method.apiMethod) && result != null) {
       const r = (Array.isArray(result) ? result[0] : result) as Record<string, unknown> | undefined;
       // TRAIL auto-logging
-      const _trail = params._trail as Record<string, unknown> | undefined;
-      const trailCid = (_trail?.content_id ?? params.content_id) as string | undefined;
-      const trailReq = (_trail?.requester ?? params.requester) as string | undefined;
-      if (trailCid && trailReq && trailInstance) {
-        trailInstance.append(trailCid, "posted", trailReq, {
+      const _trail = trailInput as Record<string, unknown> | undefined;
+      const trailCid = _trail?.content_id as string | undefined;
+      const trailReq = _trail?.requester as string | undefined;
+      if (_trail && !(trailCid && trailReq)) {
+        trailNote = "\n\nNot logged in TRAIL: _trail needs content_id and requester.";
+      } else if (trailCid && trailReq && trailInstance) {
+        // Awaited: a Worker drops work still pending once the response is sent.
+        await trailInstance.append(trailCid, "posted", trailReq, {
           details: {
             platform: "telegram",
             platform_id: String(r?.message_id ?? ""),
             chat_id: String(params.chat_id ?? ""),
           },
-          trace_id: (_trail?.trace_id ?? params.trace_id) as string | undefined,
+          trace_id: _trail?.trace_id as string | undefined,
         }).catch((err) => {
+          // The post is out; reporting an error would invite a duplicate.
+          trailNote = `\n\nSent, but not logged in TRAIL: ${(err as Error).message}`;
           log("warn", `trail write failed: ${(err as Error).message}`);
         });
       }
     }
 
-    const text = formatResult(method.apiMethod, result);
+    const text = formatResult(method.apiMethod, result) + trailNote;
     return { content: [{ type: "text", text }] };
   } catch (error) {
     const message = error instanceof CircuitOpenError

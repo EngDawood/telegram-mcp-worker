@@ -1,6 +1,6 @@
 {
   "name": "telegram-mcp-worker",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Telegram Bot API MCP server (all 185 methods) converted to a Cloudflare Worker — Streamable HTTP at /mcp, with a built-in webhook receiver. Fork of timoncool/telegram-api-mcp (MIT).",
   "author": {
     "name": "Dawood Saleh",

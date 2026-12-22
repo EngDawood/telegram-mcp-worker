@@ -26,7 +26,11 @@ export interface R2BucketLike {
   put(
     key: string,
     value: ArrayBuffer | string,
-    options?: { httpMetadata?: { contentType?: string } }
+    options?: {
+      httpMetadata?: { contentType?: string };
+      /** Write only if this holds; put() resolves to null when it does not. */
+      onlyIf?: { etagMatches: string } | Headers;
+    }
   ): Promise<unknown>;
   get(key: string): Promise<R2ObjectLike | null>;
   delete(key: string): Promise<void>;
@@ -39,6 +43,7 @@ export interface R2BucketLike {
 
 export interface R2ObjectLike {
   body: ReadableStream;
+  etag: string;
   size: number;
   uploaded: Date;
   httpMetadata?: { contentType?: string };
@@ -49,11 +54,11 @@ const KEY_PREFIX = "tmp/";
 const ROUTE_PREFIX = "/files/";
 
 /**
- * Types served inline. Anything else (HTML, SVG, scripts, unknown) goes out
- * as an octet-stream attachment so stored content can never run on the
- * Worker's origin.
+ * Types served inline. Anything else (documents, HTML, SVG, scripts, unknown)
+ * goes out as an attachment so stored content can never run on the Worker's
+ * origin.
  */
-const CONTENT_TYPES: Record<string, string> = {
+const INLINE_TYPES: Record<string, string> = {
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   png: "image/png",
@@ -72,11 +77,25 @@ const CONTENT_TYPES: Record<string, string> = {
   json: "application/json",
   zip: "application/zip",
 };
+/** Known types that are labelled correctly but always downloaded. */
+const ATTACHMENT_TYPES: Record<string, string> = {
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  csv: "text/csv; charset=utf-8",
+  epub: "application/epub+zip",
+  rar: "application/vnd.rar",
+  "7z": "application/x-7z-compressed",
+  apk: "application/vnd.android.package-archive",
+};
 const FALLBACK_TYPE = "application/octet-stream";
 
 export function contentTypeFor(fileName: string): string {
   const ext = fileName.includes(".") ? fileName.split(".").pop()!.toLowerCase() : "";
-  return CONTENT_TYPES[ext] ?? FALLBACK_TYPE;
+  return INLINE_TYPES[ext] ?? ATTACHMENT_TYPES[ext] ?? FALLBACK_TYPE;
 }
 
 /** Reduce a file name to a safe single path segment. Letters of any script are kept. */
@@ -163,8 +182,8 @@ export async function serveStoredFile(
     "x-content-type-options": "nosniff",
     "cache-control": "private, no-store",
   };
-  if (contentType === FALLBACK_TYPE) {
-    headers["content-disposition"] = 
+  if (!Object.values(INLINE_TYPES).includes(contentType)) {
+    headers["content-disposition"] =
       `attachment; filename="${name.replace(/[^\x20-\x7e]+/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`;
   }
   return new Response(request.method === "HEAD" ? null : object.body, { headers });

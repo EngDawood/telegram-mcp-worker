@@ -9,6 +9,8 @@ import { ChatStore, chatFromResult } from "../core/chat-store.js";
 
 /** Default fetch timeout: 60 seconds */
 const FETCH_TIMEOUT_MS = 60_000;
+/** Longest 429 wait to sit through; longer ones go back to the caller. */
+const MAX_RETRY_AFTER_SECONDS = 60;
 
 /** Parameters that carry a file: a file_id, an HTTP URL, or a local path. */
 const FILE_FIELDS = [
@@ -198,6 +200,32 @@ function log(level: "info" | "warn" | "error", msg: string): void {
 
 function maskToken(str: string, token: string): string {
   return str.replaceAll(token, "***");
+}
+
+/** Read a body, or return null once it exceeds maxBytes, without downloading the rest. */
+async function readCapped(response: Response, maxBytes: number): Promise<Buffer | null> {
+  if (Number(response.headers.get("content-length")) > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!response.body) {
+    const bytes = Buffer.from(await response.arrayBuffer());
+    return bytes.byteLength > maxBytes ? null : bytes;
+  }
+  // content-length can be missing or wrong, so count what actually arrives.
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks);
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
 }
 
 export class TelegramClient {
@@ -446,10 +474,10 @@ export class TelegramClient {
           response.status
         );
       }
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.byteLength > this.config.maxFileSize) {
+      const bytes = await readCapped(response, this.config.maxFileSize);
+      if (!bytes) {
         throw new TelegramApiError(
-          `${target.url} is ${(bytes.byteLength / 1048576).toFixed(1)} MB — Telegram accepts at most ` +
+          `${target.url} is too large — Telegram accepts at most ` +
             `${Math.round(this.config.maxFileSize / 1048576)} MB per upload. Send a smaller file or a shorter clip.`,
           413
         );
@@ -491,8 +519,12 @@ export class TelegramClient {
       this.circuitBreaker.recordSuccess();
       await this.rememberChat(method, result);
       return result;
-    } catch (error) {
-      if (error instanceof CircuitOpenError) throw error;
+    } catch (caught) {
+      if (caught instanceof CircuitOpenError) throw caught;
+      // Network errors can echo the request URL, which contains the token.
+      const error = caught instanceof TelegramApiError
+        ? caught
+        : new Error(maskToken((caught as Error).message, this.token));
 
       const err = error as TelegramApiError;
 
@@ -503,14 +535,15 @@ export class TelegramClient {
 
       // 429: respect retry_after (or default 5s if not provided)
       if (err.statusCode === 429) {
-        if (attempt <= this.config.maxRetries) {
-          const retryAfter = err.retryAfter ?? 5;
+        const retryAfter = err.retryAfter ?? 5;
+        // A long flood wait is reported at once: the caller can come back later.
+        if (attempt <= this.config.maxRetries && retryAfter <= MAX_RETRY_AFTER_SECONDS) {
           const waitMs = retryAfter * 1000;
           log("warn", `Rate limited on ${method}, waiting ${retryAfter}s (attempt ${attempt}/${this.config.maxRetries})`);
           await sleep(waitMs);
           return this.callWithRetry(method, params, attachments, attempt + 1);
         }
-        throw error; // Exhausted retries on 429
+        throw error; // Exhausted retries on 429, or too long to wait
       }
 
       // Record failure for circuit breaker (429 already handled above)
@@ -788,9 +821,13 @@ export class TelegramClient {
   }
 
   /** Download a file by file_id. Returns the local path. */
-  async downloadFile(fileId: string, destDir: string): Promise<string> {
+  async downloadFile(
+    fileId: string,
+    destDir: string,
+    nameFor: (telegramName: string) => string = (name) => name
+  ): Promise<string> {
     const { fileName, data } = await this.fetchFile(fileId);
-    const destPath = resolve(normalize(join(destDir, fileName)));
+    const destPath = resolve(normalize(join(destDir, nameFor(fileName))));
 
     // Security: ensure dest is inside destDir
     const normalizedDir = resolve(normalize(destDir));

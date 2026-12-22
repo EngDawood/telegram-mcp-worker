@@ -467,7 +467,8 @@ const ALIASES: Record<string, string> = {
 };
 
 export function findFormat(query: string): FormatDoc | undefined {
-  const key = query.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  // telegram_find shows sendMediaGroup; the docs below say send_media_group.
+  const key = query.trim().replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[\s-]+/g, "_");
   const topic = ALIASES[key] ?? ALIASES[key.replace(/_/g, "")] ?? key;
   return (
     FORMATS.find((f) => f.topic === topic) ??
