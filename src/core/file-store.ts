@@ -25,11 +25,16 @@ export interface FileStore {
 export interface R2BucketLike {
   put(
     key: string,
-    value: ArrayBuffer,
+    value: ArrayBuffer | string,
     options?: { httpMetadata?: { contentType?: string } }
   ): Promise<unknown>;
   get(key: string): Promise<R2ObjectLike | null>;
   delete(key: string): Promise<void>;
+  list(options: { prefix: string; cursor?: string }): Promise<{
+    objects: { key: string }[];
+    truncated: boolean;
+    cursor?: string;
+  }>;
 }
 
 export interface R2ObjectLike {
