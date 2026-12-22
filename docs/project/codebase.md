@@ -12,7 +12,7 @@ src/
 ├── mcp/                 server.ts, method-registry.ts, formats.ts, methods/ (the registry)
 ├── telegram/            telegram-client.ts (Bot API client)
 ├── core/                config.ts, rate-limiter.ts, circuit-breaker.ts, file-store.ts (R2 temp files)
-└── trail/               trail.ts, post-log.ts (TRAIL protocol)
+└── trail/               trail.ts, trail-storage.ts (file or R2), post-log.ts (TRAIL protocol)
 ```
 
 ## Entry points
@@ -125,7 +125,7 @@ Telegram rejects `get_updates`; `delete_webhook` restores polling.
 
 The Worker runtime has no local filesystem, so features of the stdio
 build that rely on `node:fs` return errors when called on the Worker:
-uploads from local paths, the TRAIL log tools, and mirroring URL media
+uploads from local paths and mirroring URL media
 to disk. `download_file` and `get_message_file` work through the `FILES`
 R2 bucket and return a short-lived URL; without that binding they return
 an error (and `get_message_file` still returns the `file_id`). Everything addressed by `file_id`, URL or

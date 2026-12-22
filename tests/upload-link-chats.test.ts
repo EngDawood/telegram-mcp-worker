@@ -10,7 +10,7 @@ function fakeBucket() {
     async put(key, value) { puts(key); objects.set(key, value as string); },
     async get(key) {
       const data = objects.get(key);
-      return data === undefined ? null : { body: new Response(data).body!, size: data.length, uploaded: new Date() };
+      return data === undefined ? null : { body: new Response(data).body!, size: data.length, uploaded: new Date(), etag: "x" };
     },
     async delete(key) { objects.delete(key); },
     // One key per page, to exercise pagination.

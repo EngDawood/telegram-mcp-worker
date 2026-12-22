@@ -788,9 +788,13 @@ export class TelegramClient {
   }
 
   /** Download a file by file_id. Returns the local path. */
-  async downloadFile(fileId: string, destDir: string): Promise<string> {
+  async downloadFile(
+    fileId: string,
+    destDir: string,
+    nameFor: (telegramName: string) => string = (name) => name
+  ): Promise<string> {
     const { fileName, data } = await this.fetchFile(fileId);
-    const destPath = resolve(normalize(join(destDir, fileName)));
+    const destPath = resolve(normalize(join(destDir, nameFor(fileName))));
 
     // Security: ensure dest is inside destDir
     const normalizedDir = resolve(normalize(destDir));

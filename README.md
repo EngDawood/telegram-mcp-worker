@@ -281,8 +281,13 @@ errors on Workers:
   filesystem. Use `POST /upload` with curl or a `{base64, filename}` object
   instead (see [Uploading local files](#uploading-local-files)); sending by
   `file_id` or URL works as before
-- The TRAIL log tools
 - Mirroring URL media to disk
+
+The TRAIL log (`mark_trail`, `get_trail`, `get_trail_stats`) is kept in the
+same `FILES` R2 bucket, one JSONL object per month under `trail/`. Without the
+bucket these tools return an error. To log a post as it is sent, add
+`"_trail": {"content_id": "...", "requester": "..."}` to the `telegram_call`
+params.
 
 ## Temporary file storage
 
@@ -363,7 +368,7 @@ Telegram   ──POST /webhook───────▶ Worker ──▶ update w
 | `src/mcp/` | MCP server: `server.ts`, `method-registry.ts`, `formats.ts`, `methods/` |
 | `src/telegram/` | `telegram-client.ts`, the Bot API client |
 | `src/core/` | `config.ts`, `rate-limiter.ts`, `circuit-breaker.ts` |
-| `src/trail/` | TRAIL protocol: `trail.ts`, `post-log.ts` |
+| `src/trail/` | TRAIL protocol: `trail.ts`, `trail-storage.ts` (file or R2), `post-log.ts` |
 | `src/index.ts` | Original stdio entry point |
 | `src/config.ts` | Environment/secrets loading and tuning knobs |
 | `docs/` | Documentation: `project/` (this codebase), `bot-api/` (official docs mirror), `history/` |

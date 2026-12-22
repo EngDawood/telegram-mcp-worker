@@ -19,6 +19,7 @@ token lives on the server: never ask the user for it.
 | Learn the shape of rich posts, albums, buttons, polls | `telegram_format` |
 | Download a file by `file_id` | `download_file` |
 | Download the file in an existing message | `get_message_file` |
+| Record or check what was already posted | `mark_trail`, `get_trail`, `get_trail_stats` |
 
 If a tool is missing from the server, the deployment is older than this skill.
 Say so and fall back to `telegram_call`.

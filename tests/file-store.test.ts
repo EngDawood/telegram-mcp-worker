@@ -23,6 +23,7 @@ function fakeBucket() {
         body: new Response(o.data).body!,
         size: o.data.byteLength,
         uploaded: o.uploaded,
+        etag: "x",
         httpMetadata: { contentType: o.contentType },
       } satisfies R2ObjectLike;
     },

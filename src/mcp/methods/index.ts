@@ -51,14 +51,26 @@ export function findMethodByApiName(apiMethod: string): MethodDef | undefined {
   return allMethods.find((m) => m.apiMethod === apiMethod);
 }
 
-/** Search methods by keyword (for meta-mode) */
+/**
+ * Search methods by keywords (for meta-mode). Every word must match somewhere;
+ * matches on the method name come first, an exact name before the rest.
+ */
 export function searchMethods(query: string): MethodDef[] {
-  const q = query.toLowerCase();
-  return allMethods.filter(
-    (m) =>
-      m.toolName.includes(q) ||
-      m.apiMethod.toLowerCase().includes(q) ||
-      m.description.toLowerCase().includes(q) ||
-      m.category.includes(q)
-  );
+  const words = (query.toLowerCase().match(/[a-z0-9]+/g) ?? [])
+    // "photos" should find sendPhoto
+    .map((w) => (w.length > 3 ? w.replace(/s$/, "") : w));
+  if (words.length === 0) return [];
+
+  const rank = (m: MethodDef): number => {
+    const name = `${m.toolName} ${m.apiMethod}`.toLowerCase();
+    if (m.apiMethod.toLowerCase() === words.join("")) return 0;
+    if (words.every((w) => name.includes(w))) return 1;
+    const text = `${name} ${m.description} ${m.category}`.toLowerCase();
+    return words.every((w) => text.includes(w)) ? 2 : 3;
+  };
+  return allMethods
+    .map((method) => ({ method, rank: rank(method) }))
+    .filter((r) => r.rank < 3)
+    .sort((a, b) => a.rank - b.rank)
+    .map((r) => r.method);
 }
