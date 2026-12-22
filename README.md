@@ -306,8 +306,8 @@ the binding the tools return the `file_id` and a clear error instead of a
 URL.
 
 `get_message_file` exists because the Bot API cannot read a message by
-ID. Given a chat and message ID (for `t.me/c/1234567890/150`:
-`from_chat_id` `-1001234567890`, `message_id` `150`) it forwards the
+ID. Given a message `link` (`https://t.me/c/1234567890/150`), or a
+`from_chat_id` and `message_id`, it forwards the
 message silently to a scratch chat (default: `TELEGRAM_DEFAULT_CHAT_ID`),
 reads the `file_id`, deletes the forwarded copy and downloads the file.
 
