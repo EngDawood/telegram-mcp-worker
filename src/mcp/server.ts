@@ -156,8 +156,9 @@ function registerMetaTools(server: McpServer, client: TelegramClient, config: Co
     "telegram_call",
     "Call any Telegram Bot API method. Use telegram_find first to discover method names and required parameters. " +
       (hasUploadLink
-        ? "To send a LOCAL file, do not use this tool and never write the file out as base64: call " +
-          "get_upload_link and run the curl command it returns. File fields here take an https URL or a file_id."
+        ? "To send a LOCAL file of any size, call get_upload_link and run the curl command it returns. " +
+          "File fields here take an https URL, a file_id, or, for files under about 10 KB when you have no shell, " +
+          "{\"base64\": \"...\", \"filename\": \"...\"}."
         : "File fields take an https URL, a file_id, or a local path when this server runs on the same machine. " +
           "See telegram_format topic 'upload'."),
     {

@@ -66,7 +66,7 @@ function localPathError(field: string, value: string): TelegramApiError {
     `${field}: "${value}" is a local path on your machine — this server cannot read it ` +
       `(on the Cloudflare Worker there is no access to your filesystem, and Telegram itself ` +
       `only accepts a file_id or an http(s) URL as a string). Call the get_upload_link tool and run ` +
-      `the curl command it returns; do not write the file out as base64. With the token you can also run: ` +
+      `the curl command it returns (any size up to 50 MB). With the token you can also run: ` +
       `curl -X POST <worker>/upload -H "Authorization: Bearer <MCP_AUTH_TOKEN>" ` +
       `-F chat_id=<id> -F ${field}=@${value.replace(/^file:\/\//i, "")}. An https URL or a file_id also works. ` +
       `Ask telegram_format for the "upload" topic.`,
