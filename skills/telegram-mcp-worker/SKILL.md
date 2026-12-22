@@ -73,9 +73,9 @@ downloads it (up to 50 MB):
 
 **Already on Telegram:** pass its `file_id` the same way.
 
-**No shell and a tiny file (a few KB):** pass
-`{"base64": "...", "filename": "..."}` as the file field. Do not do this for
-larger files: the whole file would have to be written out as tokens.
+**Never write a file out as base64**, whatever its size. Without a shell to
+run curl, tell the user the file cannot be sent from here and ask for an https
+link to it.
 
 A local path string such as `"/tmp/report.pdf"` never works in
 `telegram_call`, because the server cannot read the agent's disk.

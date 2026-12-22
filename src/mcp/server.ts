@@ -59,7 +59,7 @@ export function buildServer(
   log("info", `Starting server in ${config.metaMode ? "meta" : "standard"} mode with ${allMethods.length} methods`);
 
   if (config.metaMode) {
-    registerMetaTools(server, client, config);
+    registerMetaTools(server, client, config, Boolean(options.createUploadLink));
   } else {
     registerAllTools(server, client, config);
   }
@@ -109,7 +109,7 @@ function registerAllTools(server: McpServer, client: TelegramClient, config: Con
 
 // ─── Meta Mode ──────────────────────────────────────────────────────────
 
-function registerMetaTools(server: McpServer, client: TelegramClient, config: Config): void {
+function registerMetaTools(server: McpServer, client: TelegramClient, config: Config, hasUploadLink: boolean): void {
   server.tool(
     "telegram_find",
     "Search Telegram Bot API methods by keyword. Returns matching methods with their parameters. Use this to discover available methods before calling them.",
@@ -155,9 +155,11 @@ function registerMetaTools(server: McpServer, client: TelegramClient, config: Co
   server.tool(
     "telegram_call",
     "Call any Telegram Bot API method. Use telegram_find first to discover method names and required parameters. " +
-      "To upload a local file, pass the file field as {\"base64\": \"...\", \"filename\": \"...\"} (max 20 MB) — " +
-      "a bare local path string cannot work on a remote server. With shell access, prefer the " +
-      "get_upload_link tool, which returns a ready curl command (50 MB, no token needed).",
+      (hasUploadLink
+        ? "To send a LOCAL file, do not use this tool and never write the file out as base64: call " +
+          "get_upload_link and run the curl command it returns. File fields here take an https URL or a file_id."
+        : "File fields take an https URL, a file_id, or a local path when this server runs on the same machine. " +
+          "See telegram_format topic 'upload'."),
     {
       method: z.string().describe("API method name (e.g. sendMessage, banChatMember)"),
       params: z.record(z.unknown()).optional().describe("Method parameters as JSON object"),
