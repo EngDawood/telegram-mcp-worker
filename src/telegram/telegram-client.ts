@@ -1,4 +1,5 @@
 import { readFile, writeFile, stat, mkdir, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, normalize, sep } from "node:path";
 import { Config } from "../core/config.js";
@@ -455,7 +456,7 @@ export class TelegramClient {
         );
       }
       // One directory per file: the name on disk is the name Telegram shows.
-      const dir = join(this.mirrorDir, crypto.randomUUID());
+      const dir = join(this.mirrorDir, randomUUID());
       await mkdir(dir, { recursive: true });
       tempDirs.push(dir);
       const filePath = join(dir, filenameForUrl(target.url, response.headers.get("content-type")));
