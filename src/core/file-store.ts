@@ -79,11 +79,12 @@ export function contentTypeFor(fileName: string): string {
   return CONTENT_TYPES[ext] ?? FALLBACK_TYPE;
 }
 
-/** Reduce a file name to a safe single path segment. */
+/** Reduce a file name to a safe single path segment. Letters of any script are kept. */
 export function sanitizeFileName(fileName: string): string {
   const base = fileName.split(/[\\/]/).pop() ?? "";
-  const clean = base.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(-120);
-  return clean || "file";
+  const clean = base.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}._-]+/gu, "_");
+  // Cut by code point, so a character is never split in half.
+  return [...clean].slice(-120).join("").replace(/^\.+/, "") || "file";
 }
 
 export function parseTtl(raw: string | undefined): number {
@@ -104,7 +105,7 @@ export class R2FileStore implements FileStore {
     const path = `${crypto.randomUUID()}/${name}`;
     await this.bucket.put(KEY_PREFIX + path, data, { httpMetadata: { contentType } });
     return {
-      url: `${this.origin}${ROUTE_PREFIX}${path}`,
+      url: `${this.origin}${ROUTE_PREFIX}${encodeURI(path)}`,
       expiresAt: new Date(Date.now() + this.ttlSeconds * 1000).toISOString(),
       size: data.byteLength,
       contentType,
@@ -134,9 +135,17 @@ export async function serveStoredFile(
     });
   }
 
-  const path = decodeURIComponent(pathname.slice(ROUTE_PREFIX.length));
+  let path: string;
+  try {
+    path = decodeURIComponent(pathname.slice(ROUTE_PREFIX.length));
+  } catch {
+    return notFound(); // malformed percent-encoding
+  }
+  const [id, name, ...rest] = path.split("/");
   // Exactly "<uuid>/<name>": nothing else in the bucket is reachable.
-  if (!bucket || !/^[0-9a-f-]{36}\/[A-Za-z0-9._-]+$/.test(path)) return notFound();
+  if (!bucket || !/^[0-9a-f-]{36}$/.test(id) || !name || rest.length > 0 || name !== sanitizeFileName(name)) {
+    return notFound();
+  }
 
   const key = KEY_PREFIX + path;
   const object = await bucket.get(key);
@@ -155,7 +164,8 @@ export async function serveStoredFile(
     "cache-control": "private, no-store",
   };
   if (contentType === FALLBACK_TYPE) {
-    headers["content-disposition"] = `attachment; filename="${path.split("/")[1]}"`;
+    headers["content-disposition"] = 
+      `attachment; filename="${name.replace(/[^\x20-\x7e]+/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`;
   }
   return new Response(request.method === "HEAD" ? null : object.body, { headers });
 }

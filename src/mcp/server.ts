@@ -360,6 +360,21 @@ export function extractMedia(
   return null;
 }
 
+/**
+ * Split a message link into chat and message ID. Handles private
+ * (t.me/c/<id>/<msg>), public (t.me/<name>/<msg>) and topic links
+ * (.../<topic>/<msg>); null when it is not a message link.
+ */
+export function parseMessageLink(link: string): { chatId: string; messageId: number } | null {
+  const match =
+    /^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\/(?:c\/(\d+)|(?:s\/)?([A-Za-z]\w{3,}))\/(?:\d+\/)?(\d+)\/?(?:\?([^#]*))?(?:#.*)?$/i
+      .exec(link.trim());
+  if (!match) return null;
+  // ?comment=N points at a message in the linked discussion group, not at this one.
+  if (new URLSearchParams(match[4] ?? "").has("comment")) return null;
+  return { chatId: match[1] ? `-100${match[1]}` : `@${match[2]}`, messageId: Number(match[3]) };
+}
+
 function registerDownloadTools(
   server: McpServer,
   client: TelegramClient,
@@ -422,13 +437,14 @@ function registerDownloadTools(
 
   server.tool(
     "get_message_file",
-    "Get the file (photo, document, video, voice, ...) attached to an existing message by chat + message ID. " +
+    "Get the file (photo, document, video, voice, ...) attached to an existing message. Pass its t.me link, " +
+      "or from_chat_id + message_id. " +
       "The Bot API cannot read a message by ID, so this forwards it silently to a scratch chat, reads the file_id, " +
-      "deletes the forwarded copy, and downloads the file. For a link like t.me/c/1234567890/150 use " +
-      "from_chat_id -1001234567890 and message_id 150. The bot must be able to read the source chat.",
+      "deletes the forwarded copy, and downloads the file. The bot must be able to read the source chat.",
     {
-      from_chat_id: chatId.describe("Chat the message lives in (ID or @username)"),
-      message_id: z.number().int().describe("ID of the message that carries the file"),
+      link: z.string().optional().describe("Message link, e.g. https://t.me/c/1234567890/150 or https://t.me/channel/150"),
+      from_chat_id: chatId.optional().describe("Chat the message lives in (ID or @username); not needed with link"),
+      message_id: z.number().int().optional().describe("ID of the message that carries the file; not needed with link"),
       scratch_chat_id: chatId.optional().describe(
         "Chat the temporary forward goes to — a private chat with the bot is best" +
           (config.defaultChatId ? ` (default: ${config.defaultChatId})` : " (required: no default chat is configured)")
@@ -439,6 +455,23 @@ function registerDownloadTools(
     async (params) => {
       const fail = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
 
+      let fromChatId = params.from_chat_id;
+      let messageId = params.message_id;
+      if (params.link !== undefined) {
+        const parsed = parseMessageLink(params.link);
+        if (!parsed) {
+          return fail(
+            `"${params.link}" is not a message link this tool can read. Expected https://t.me/c/<id>/<message> ` +
+              "or https://t.me/<channel>/<message> (links to comments are not supported)."
+          );
+        }
+        fromChatId = parsed.chatId;
+        messageId = parsed.messageId;
+      }
+      if (fromChatId === undefined || messageId === undefined) {
+        return fail("Pass link, or both from_chat_id and message_id.");
+      }
+
       const scratch = params.scratch_chat_id ?? config.defaultChatId;
       if (scratch === undefined) {
         return fail("scratch_chat_id is required: no TELEGRAM_DEFAULT_CHAT_ID is configured.");
@@ -447,8 +480,8 @@ function registerDownloadTools(
       try {
         const forwarded = (await client.call("forwardMessage", {
           chat_id: scratch,
-          from_chat_id: params.from_chat_id,
-          message_id: params.message_id,
+          from_chat_id: fromChatId,
+          message_id: messageId,
           disable_notification: true,
         })) as Record<string, unknown>;
 
@@ -462,7 +495,7 @@ function registerDownloadTools(
 
         const media = extractMedia(forwarded);
         if (!media) {
-          return fail(`Message ${params.message_id} has no downloadable file.${cleanup ? ` ${cleanup}` : ""}`);
+          return fail(`Message ${messageId} has no downloadable file.${cleanup ? ` ${cleanup}` : ""}`);
         }
 
         const result: Record<string, unknown> = { kind: media.kind, file_id: media.fileId };

@@ -97,8 +97,8 @@ A local path string such as `"/tmp/report.pdf"` never works in
 - Bots cannot read chat history or search old messages. Say so instead of
   looking for a method.
 - To get the file in `t.me/c/1234567890/150`, call `get_message_file` with
-  `from_chat_id` `-1001234567890` and `message_id` `150`. For
-  `t.me/name/150`, use `@name`. The download URL expires in about an hour.
+  that `link`. On an older server without `link`, pass `from_chat_id`
+  `-1001234567890` and `message_id` `150`. The download URL expires in about an hour.
 - `getWebhookInfo` shows whether a webhook is set. If its `url` is empty,
   `getUpdates` works. If not, `getUpdates` fails and updates go to the webhook;
   do not delete the webhook unless the user asks.
