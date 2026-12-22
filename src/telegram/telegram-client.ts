@@ -1,9 +1,10 @@
-import { readFile, writeFile, stat, mkdir, unlink } from "node:fs/promises";
+import { readFile, writeFile, stat, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, normalize, sep } from "node:path";
 import { Config } from "../core/config.js";
 import { RateLimiter } from "../core/rate-limiter.js";
 import { CircuitBreaker, CircuitOpenError } from "../core/circuit-breaker.js";
+import { ChatStore, chatFromResult } from "../core/chat-store.js";
 
 /** Default fetch timeout: 60 seconds */
 const FETCH_TIMEOUT_MS = 60_000;
@@ -65,7 +66,8 @@ function localPathError(field: string, value: string): TelegramApiError {
       `(on the Cloudflare Worker there is no access to your filesystem, and Telegram itself ` +
       `only accepts a file_id or an http(s) URL as a string). Upload the bytes instead: ` +
       `curl -X POST <worker>/upload -H "Authorization: Bearer <MCP_AUTH_TOKEN>" ` +
-      `-F chat_id=<id> -F ${field}=@${value.replace(/^file:\/\//i, "")} — or pass ` +
+      `-F chat_id=<id> -F ${field}=@${value.replace(/^file:\/\//i, "")} — without that token, call the ` +
+      `get_upload_link tool for a ready-to-run curl command — or pass ` +
       `${field} as {"base64": "...", "filename": "..."} via telegram_call, an https URL, ` +
       `or a file_id. Ask telegram_format for the "upload" topic.`,
     400
@@ -208,7 +210,8 @@ export class TelegramClient {
   /** Where URLs Telegram could not fetch are mirrored before being uploaded. */
   private mirrorDir: string;
 
-  constructor(config: Config) {
+  /** @param chatStore When given, chats seen in successful results are remembered. */
+  constructor(config: Config, private chatStore?: ChatStore) {
     this.config = config;
     this.token = config.botToken;
     this.mirrorDir = join(tmpdir(), "telegram-api-mcp");
@@ -275,7 +278,7 @@ export class TelegramClient {
       try {
         return await this.callWithRetry(method, mirrored.params, attachments);
       } finally {
-        await Promise.all(mirrored.tempFiles.map((f) => unlink(f).catch(() => undefined)));
+        await Promise.all(mirrored.tempDirs.map((d) => rm(d, { recursive: true, force: true }).catch(() => undefined)));
       }
     }
 
@@ -422,14 +425,12 @@ export class TelegramClient {
   /** Download every remote file field to a temp file and swap the URLs for local paths. */
   private async mirrorRemoteFiles(
     params: Record<string, unknown>
-  ): Promise<{ params: Record<string, unknown>; tempFiles: string[] }> {
+  ): Promise<{ params: Record<string, unknown>; tempDirs: string[] }> {
     const copy = structuredClone(params) as Record<string, unknown>;
     const targets = this.collectRemoteUrls(copy);
-    const dir = this.mirrorDir;
-    await mkdir(dir, { recursive: true });
 
-    const tempFiles: string[] = [];
-    for (const [index, target] of targets.entries()) {
+    const tempDirs: string[] = [];
+    for (const target of targets) {
       let response: Response;
       try {
         response = await fetch(target.url, { redirect: "follow" });
@@ -453,13 +454,16 @@ export class TelegramClient {
           413
         );
       }
-      const filePath = join(dir, `${index}-${filenameForUrl(target.url, response.headers.get("content-type"))}`);
+      // One directory per file: the name on disk is the name Telegram shows.
+      const dir = join(this.mirrorDir, crypto.randomUUID());
+      await mkdir(dir, { recursive: true });
+      tempDirs.push(dir);
+      const filePath = join(dir, filenameForUrl(target.url, response.headers.get("content-type")));
       await writeFile(filePath, bytes);
-      tempFiles.push(filePath);
       target.setter(filePath);
     }
 
-    return { params: copy, tempFiles };
+    return { params: copy, tempDirs };
   }
 
   private applyDefaults(params: Record<string, unknown>): Record<string, unknown> {
@@ -485,6 +489,7 @@ export class TelegramClient {
         : await this.callJson(method, params);
 
       this.circuitBreaker.recordSuccess();
+      await this.rememberChat(method, result);
       return result;
     } catch (error) {
       if (error instanceof CircuitOpenError) throw error;
@@ -523,6 +528,17 @@ export class TelegramClient {
       }
 
       throw error;
+    }
+  }
+
+  /** Never throws: the Telegram call already succeeded, so it must not be retried. */
+  private async rememberChat(method: string, result: unknown): Promise<void> {
+    if (!this.chatStore) return;
+    try {
+      const chat = chatFromResult(method, result);
+      if (chat) await this.chatStore.remember(chat);
+    } catch (error) {
+      log("warn", `Could not remember chat: ${(error as Error).message}`);
     }
   }
 

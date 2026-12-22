@@ -11,7 +11,7 @@
 
 </div>
 
-185/185 Bot API methods with Zod validation, token masking, tool annotations, and zero bloat (2 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 191 tools collapse to 8, saving ~99% of the context tokens the tool definitions used to take.
+185/185 Bot API methods with Zod validation, token masking, tool annotations, and zero bloat (2 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 193 tools collapse to 10, saving ~99% of the context tokens the tool definitions used to take.
 
 **Live deployment:** `https://telegram-mcp-worker.engdawood.workers.dev`
 
@@ -68,9 +68,10 @@ Point any MCP client at the hosted endpoint:
 
 The live deployment runs in meta-mode (`TELEGRAM_META_MODE=true` in
 `wrangler.toml` under `[vars]`). Instead of one MCP tool per Bot API method
-(191 tools, each carrying its full input schema), the server exposes only 8
+(193 tools, each carrying its full input schema), the server exposes only 10
 tools — `telegram_find`, `telegram_call`, `telegram_format`,
-`download_file`, `get_message_file` and the TRAIL tools (`get_trail`,
+`download_file`, `get_message_file`, `get_upload_link`, `list_chats` and the
+TRAIL tools (`get_trail`,
 `mark_trail`, `get_trail_stats`) — which saves ~99% of the context tokens
 the tool definitions used to take. The full Bot API is still available
 through the two meta-tools:
@@ -85,7 +86,7 @@ through the two meta-tools:
 To enable it on your own deployment, set `TELEGRAM_META_MODE` to `"true"`
 as a plain Variable (not a Secret) — in `wrangler.toml` under `[vars]` or in
 the dashboard under Settings → Variables — and redeploy. Remove it (or set
-it to `"false"`) to go back to the standard 191-tool mode.
+it to `"false"`) to go back to the standard 193-tool mode.
 
 ## Claude plugin
 
@@ -151,7 +152,15 @@ documented in `src/config.ts`; `TELEGRAM_META_MODE` is covered in
 A local path string (`"/tmp/report.zip"`, `"file:///tmp/report.zip"`) can
 never work through `telegram_call` on the Worker: the Worker cannot read
 your disk, and Telegram treats a string file field as a `file_id` or URL.
-The bytes have to travel in the request. Two routes:
+The bytes have to travel in the request.
+
+**`get_upload_link` — for agents with a shell (up to 50 MB).** The tool takes
+`chat_id`, `type` and `caption` and returns a curl command with a signed URL,
+so the agent never needs `MCP_AUTH_TOKEN`. The link works for that chat only
+and expires after 15 minutes. It requires `MCP_AUTH_TOKEN` to be set on the
+Worker. The agent's sandbox must be allowed to reach the Worker's host.
+
+Two other routes:
 
 **curl — upload by local path (up to 50 MB):**
 
@@ -211,7 +220,7 @@ tool):
   "params": {
     "url": "https://<your-worker>.workers.dev/webhook",
     "secret_token": "<same value as the WEBHOOK_SECRET secret>",
-    "allowed_updates": ["message", "edited_message", "channel_post", "edited_channel_post", "callback_query", "inline_query"]
+    "allowed_updates": ["my_chat_member", "message", "edited_message", "channel_post", "edited_channel_post", "callback_query", "inline_query"]
   }
 }
 ```
@@ -302,6 +311,19 @@ ID. Given a chat and message ID (for `t.me/c/1234567890/150`:
 message silently to a scratch chat (default: `TELEGRAM_DEFAULT_CHAT_ID`),
 reads the `file_id`, deletes the forwarded copy and downloads the file.
 
+## Listing the bot's chats
+
+The Bot API has no method that lists a bot's chats, so `list_chats` returns
+the ones the Worker has seen, stored under `chats/` in the `FILES` bucket:
+
+- any chat a call succeeded on (sending to it, or `getChat`)
+- any chat in a webhook update, when `WEBHOOK_SECRET` is set. Include
+  `my_chat_member` in `allowed_updates` to catch the bot being added.
+
+Channels the bot joined earlier are missing until one of these happens. To
+add one now, call `getChat` with its `@username` or ID. Each listed channel
+or group is checked live for the bot's status and, in channels, `can_post`.
+
 ## Architecture
 
 ```text
@@ -320,10 +342,10 @@ Telegram   ──POST /webhook───────▶ Worker ──▶ update w
 - **Declarative tool registry.** All 185 Bot API methods are defined as
   data — name, Bot API endpoint, Zod input schema — and served by one
   generic handler, alongside the `telegram_format` helper, `download_file`,
-  `get_message_file` and the TRAIL tools. With `TELEGRAM_META_MODE=true` the registry
+  `get_message_file`, `get_upload_link`, `list_chats` and the TRAIL tools. With `TELEGRAM_META_MODE=true` the registry
   collapses into two meta-tools (`telegram_find` / `telegram_call`), plus
-  `telegram_format`, `download_file`, `get_message_file` and the TRAIL tools
-  — 8 tools in total on the live deployment.
+  `telegram_format`, `download_file`, `get_message_file`, `get_upload_link`,
+  `list_chats` and the TRAIL tools — 10 tools in total on the live deployment.
 - **Telegram client.** A plain `fetch`-based Bot API client
   (`src/telegram/telegram-client.ts`) with global and per-chat rate limiting, a
   circuit breaker and retry with backoff. It also masks the bot token in

@@ -11,12 +11,18 @@ import { CircuitOpenError } from "../core/circuit-breaker.js";
 import { FORMATS, findFormat, formatIndex } from "./formats.js";
 import { Trail } from "../trail/trail.js";
 import { FileStore } from "../core/file-store.js";
+import { ChatStore, KnownChat } from "../core/chat-store.js";
+import { UploadTicket, UPLOAD_TICKET_TTL_SECONDS } from "../core/upload-ticket.js";
 
 export interface ServerOptions {
   /** Where downloaded files go when there is no local filesystem (Worker + R2). */
   fileStore?: FileStore;
   /** True on runtimes without a local filesystem (the Worker). */
   noLocalFs?: boolean;
+  /** Chats the bot has been seen in; enables list_chats. */
+  chatStore?: ChatStore;
+  /** Turns a ticket into a token-free upload URL; enables get_upload_link. */
+  createUploadLink?: (ticket: UploadTicket) => Promise<string>;
 }
 
 /** Pre-built Zod schemas for all methods (built once, reused on every call). */
@@ -43,7 +49,7 @@ export function buildServer(
   config: Config,
   options: ServerOptions = {}
 ): { server: McpServer; client: TelegramClient } {
-  const client = new TelegramClient(config);
+  const client = new TelegramClient(config, options.chatStore);
 
   const server = new McpServer({
     name: "telegram-api-mcp",
@@ -61,6 +67,8 @@ export function buildServer(
   registerFormatTool(server);
   trailInstance = registerTrailTools(server);
   registerDownloadTools(server, client, config, options);
+  if (options.createUploadLink) registerUploadLinkTool(server, config, options.createUploadLink);
+  if (options.chatStore) registerListChatsTool(server, client, config, options.chatStore);
 
   return { server, client };
 }
@@ -148,8 +156,8 @@ function registerMetaTools(server: McpServer, client: TelegramClient, config: Co
     "telegram_call",
     "Call any Telegram Bot API method. Use telegram_find first to discover method names and required parameters. " +
       "To upload a local file, pass the file field as {\"base64\": \"...\", \"filename\": \"...\"} (max 20 MB) — " +
-      "a bare local path string cannot work on a remote server; with shell access, curl POST /upload " +
-      "with -F document=@/path/to/file instead (50 MB). See telegram_format topic 'upload'.",
+      "a bare local path string cannot work on a remote server. With shell access, prefer the " +
+      "get_upload_link tool, which returns a ready curl command (50 MB, no token needed).",
     {
       method: z.string().describe("API method name (e.g. sendMessage, banChatMember)"),
       params: z.record(z.unknown()).optional().describe("Method parameters as JSON object"),
@@ -469,6 +477,115 @@ function registerDownloadTools(
         return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
       } catch (error) {
         return fail(`get_message_file failed: ${(error as Error).message}`);
+      }
+    }
+  );
+}
+
+// ─── Upload link ────────────────────────────────────────────────────────
+
+function registerUploadLinkTool(
+  server: McpServer,
+  config: Config,
+  createUploadLink: (ticket: UploadTicket) => Promise<string>
+): void {
+  server.tool(
+    "get_upload_link",
+    "Send a LOCAL file (up to 50 MB) to a chat or channel. Returns a curl command to run in your shell; " +
+      "running it uploads the file and posts it. No token is needed. This is the best way to send a file " +
+      "from disk: do not base64 it into telegram_call. The link works only for this chat and expires in " +
+      `${UPLOAD_TICKET_TTL_SECONDS / 60} minutes. Each run of the command posts the file again.`,
+    {
+      chat_id: z.union([z.number().int(), z.string()]).optional().describe(
+        "Target chat ID or @channelusername" +
+          (config.defaultChatId ? ` (default: ${config.defaultChatId})` : " (required: no default chat is configured)")
+      ),
+      type: z.enum(["document", "photo", "video", "audio", "voice", "animation", "sticker", "video_note"])
+        .optional().describe("How to send it (default: document, which keeps the file as is)"),
+      caption: z.string().max(4096).optional().describe("Caption (Telegram limit: 1024 characters after formatting)"),
+      parse_mode: z.enum(["HTML", "MarkdownV2", "Markdown"]).optional().describe("Caption formatting"),
+      message_thread_id: z.number().int().optional().describe("Forum topic ID"),
+      disable_notification: z.boolean().optional().describe("Send silently"),
+    },
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    async ({ type, ...rest }) => {
+      const params = { ...rest, chat_id: rest.chat_id ?? config.defaultChatId };
+      if (params.chat_id === undefined) {
+        return {
+          content: [{ type: "text" as const, text: "chat_id is required: no TELEGRAM_DEFAULT_CHAT_ID is configured." }],
+          isError: true,
+        };
+      }
+      const field = type ?? "document";
+      const exp = Date.now() + UPLOAD_TICKET_TTL_SECONDS * 1000;
+      const url = await createUploadLink({ field, params, exp });
+      return {
+        content: [{
+          type: "text" as const,
+          text:
+            `Run this, replacing the path (expires ${new Date(exp).toISOString()}):\n\n` +
+            `curl -sS -F '${field}=@/path/to/file' '${url}'\n\n` +
+            `Success looks like {"ok":true,"result":{"message_id":...}}. If curl cannot reach the host, ` +
+            `the sandbox's network policy must allow ${new URL(url).hostname}.`,
+        }],
+      };
+    }
+  );
+}
+
+// ─── Chats ──────────────────────────────────────────────────────────────
+
+/** Live checks per list_chats call; Workers cap outgoing requests per invocation. */
+const MAX_LIVE_CHECKS = 40;
+
+function registerListChatsTool(
+  server: McpServer,
+  client: TelegramClient,
+  config: Config,
+  chatStore: ChatStore
+): void {
+  const botId = Number(config.botToken.split(":")[0]);
+
+  const describeChat = async (chat: KnownChat, live: boolean): Promise<Record<string, unknown>> => {
+    if (!live || chat.type === "private") return { ...chat };
+    try {
+      const member = (await client.call("getChatMember", { chat_id: chat.id, user_id: botId })) as Record<string, unknown>;
+      const row: Record<string, unknown> = { ...chat, status: member.status };
+      // Only channels have this right; in groups an ordinary member can post.
+      if (chat.type === "channel") row.can_post = member.status === "administrator" && member.can_post_messages === true;
+      return row;
+    } catch (error) {
+      return { ...chat, check_error: (error as Error).message };
+    }
+  };
+
+  server.tool(
+    "list_chats",
+    "List the channels, groups and private chats this bot knows, with chat_id, title and the bot's current status. " +
+      "The Bot API cannot list a bot's chats, so this shows chats seen since tracking began: any chat that sent " +
+      "the webhook an update or that a call here succeeded on. To add a missing one, call getChat on its " +
+      "@username or ID through telegram_call.",
+    {
+      type: z.enum(["channel", "supergroup", "group", "private"]).optional().describe("Only this chat type"),
+    },
+    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    async (params) => {
+      try {
+        const chats = (await chatStore.list()).filter((c) => !params.type || c.type === params.type);
+        const rows = await Promise.all(chats.map((chat, i) => describeChat(chat, i < MAX_LIVE_CHECKS)));
+        const result: Record<string, unknown> = { count: rows.length, chats: rows };
+        if (chats.length > MAX_LIVE_CHECKS) {
+          result.note = `Only the first ${MAX_LIVE_CHECKS} were checked live; the rest show the last known status.`;
+        }
+        if (rows.length === 0) {
+          result.note = "No matching chats seen yet. Call getChat on a channel's @username or ID to add it.";
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+      } catch (error) {
+        return {
+          content: [{ type: "text" as const, text: `list_chats failed: ${(error as Error).message}` }],
+          isError: true,
+        };
       }
     }
   );

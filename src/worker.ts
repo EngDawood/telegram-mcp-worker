@@ -24,6 +24,7 @@
  *                         get_message_file store files there and return a
  *                         short-lived URL served at GET /files/<key>
  *                         (lifetime: FILES_TTL_SECONDS, default 3600).
+ *                         Also holds the known-chats list for list_chats.
  *
  * Webhook: point the bot's webhook at POST /webhook on this worker (via the
  * set_webhook MCP tool). Updates are written to the worker log (Workers
@@ -39,6 +40,8 @@ import { loadConfig } from "./core/config.js";
 import { buildServer } from "./mcp/server.js";
 import { TelegramClient, TelegramApiError, FileAttachment } from "./telegram/telegram-client.js";
 import { R2BucketLike, R2FileStore, parseTtl, serveStoredFile } from "./core/file-store.js";
+import { R2ChatStore, chatFromUpdate } from "./core/chat-store.js";
+import { UploadTicket, signUploadTicket, verifyUploadTicket } from "./core/upload-ticket.js";
 
 export interface Env {
   TELEGRAM_BOT_TOKEN?: string;
@@ -107,6 +110,9 @@ const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
  * cover) are forwarded as-is. Auth is the same MCP_AUTH_TOKEN as /mcp, and it
  * is REQUIRED here: without a configured token the endpoint stays closed
  * rather than becoming an open relay to the bot.
+ *
+ * Alternatively `?ticket=` (from the get_upload_link tool) replaces the token.
+ * A ticket fixes the chat, file field and caption, so form text is ignored.
  */
 async function handleUpload(request: Request, env: Env): Promise<Response> {
   if (!env.MCP_AUTH_TOKEN) {
@@ -115,7 +121,17 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
       503
     );
   }
-  if (!isAuthorized(request, env.MCP_AUTH_TOKEN)) {
+  const rawTicket = new URL(request.url).searchParams.get("ticket");
+  let ticket: UploadTicket | null = null;
+  if (rawTicket !== null) {
+    ticket = await verifyUploadTicket(rawTicket, env.MCP_AUTH_TOKEN);
+    if (!ticket) {
+      return json(
+        { ok: false, error: "invalid_ticket", message: "Upload link is invalid or expired. Call get_upload_link again." },
+        401
+      );
+    }
+  } else if (!isAuthorized(request, env.MCP_AUTH_TOKEN)) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
   if (request.method !== "POST") {
@@ -132,13 +148,14 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  const params: Record<string, unknown> = {};
+  const params: Record<string, unknown> = { ...ticket?.params };
   const attachments = new Map<string, FileAttachment>();
   const primaryFields: string[] = [];
   let explicitMethod: string | undefined;
 
   for (const [name, value] of form.entries()) {
     if (typeof value === "string") {
+      if (ticket) continue;
       if (name === "method") explicitMethod = value;
       else params[name] = value;
       continue;
@@ -182,6 +199,12 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
   }
 
   const field = primaryFields[0];
+  if (ticket && ticket.field !== field) {
+    return json(
+      { ok: false, error: "field_mismatch", message: `This upload link expects -F ${ticket.field}=@/path/to/file, got "${field}".` },
+      400
+    );
+  }
   const method = explicitMethod ?? UPLOAD_FIELD_METHODS[field];
   if (!Object.values(UPLOAD_FIELD_METHODS).includes(method)) {
     return json(
@@ -218,7 +241,7 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
     return json({ ok: false, error: "server_misconfigured", message: (error as Error).message }, 500);
   }
 
-  const client = new TelegramClient(config);
+  const client = new TelegramClient(config, env.FILES && new R2ChatStore(env.FILES));
   try {
     const result = await client.uploadWithAttachments(method, params, attachments);
     return json({ ok: true, result });
@@ -270,6 +293,16 @@ export default {
       // v1 receiver: acknowledge fast and keep the update in the worker log
       // (visible in the Cloudflare dashboard observability / wrangler tail).
       console.log("telegram_update", JSON.stringify(update));
+      // Only trust updates proven to come from Telegram; a storage failure must
+      // not make Telegram redeliver the update.
+      if (env.FILES && env.WEBHOOK_SECRET) {
+        try {
+          const chat = chatFromUpdate(update);
+          if (chat) await new R2ChatStore(env.FILES).remember(chat);
+        } catch (error) {
+          console.error("chat_store_failed", (error as Error).message);
+        }
+      }
       return json({ ok: true });
     }
 
@@ -298,8 +331,13 @@ export default {
       return json({ error: "server_misconfigured", message: (error as Error).message }, 500);
     }
 
+    const secret = env.MCP_AUTH_TOKEN;
     const { server, client } = buildServer(config, {
       noLocalFs: true,
+      chatStore: env.FILES ? new R2ChatStore(env.FILES) : undefined,
+      createUploadLink: secret
+        ? async (ticket) => `${url.origin}/upload?ticket=${await signUploadTicket(ticket, secret)}`
+        : undefined,
       fileStore: env.FILES ? new R2FileStore(env.FILES, url.origin, fileTtl) : undefined,
     });
     const transport = new WebStandardStreamableHTTPServerTransport({

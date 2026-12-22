@@ -186,13 +186,16 @@ Upload ceiling is 10 MB for photos and 50 MB for other files. Captions follow th
 const UPLOAD: FormatDoc = {
   topic: "upload",
   applies: "send_document, send_photo, send_video, send_audio, send_voice, send_animation, send_sticker and every other file field",
-  summary: "Upload a local file: curl POST /upload with the path, or pass {base64, filename} in telegram_call. A bare local path string never works on a remote server.",
+  summary: "Upload a local file: get_upload_link for a ready curl command, curl POST /upload with the token, or pass {base64, filename} in telegram_call. A bare local path string never works on a remote server.",
   body: `# upload — sending a local file
 
 **A bare local path string does not work** when this server runs remotely (the Cloudflare
 Worker): it cannot read your disk, and Telegram treats a string file field as a file_id or
 URL — that is the "invalid file HTTP URL specified: URL host is empty" error. The bytes
-have to travel in the request. Two ways:
+have to travel in the request.
+
+**Easiest: call the \`get_upload_link\` tool.** It returns a ready curl command that needs no
+token (50 MB). The two routes below are the alternatives.
 
 ## 1. curl — upload by local path (up to 50 MB)
 

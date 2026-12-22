@@ -14,7 +14,7 @@ function fakeBucket() {
   const objects = new Map<string, { data: ArrayBuffer; uploaded: Date; contentType?: string }>();
   const bucket: R2BucketLike = {
     async put(key, value, options) {
-      objects.set(key, { data: value, uploaded: new Date(), contentType: options?.httpMetadata?.contentType });
+      objects.set(key, { data: typeof value === "string" ? bytes(value) : value, uploaded: new Date(), contentType: options?.httpMetadata?.contentType });
     },
     async get(key) {
       const o = objects.get(key);
@@ -28,6 +28,9 @@ function fakeBucket() {
     },
     async delete(key) {
       objects.delete(key);
+    },
+    async list({ prefix }) {
+      return { objects: [...objects.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })), truncated: false };
     },
   };
   return { bucket, objects };

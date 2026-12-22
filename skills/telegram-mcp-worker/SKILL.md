@@ -1,78 +1,116 @@
 ---
 name: telegram-mcp-worker
-description: Send and receive Telegram messages through the telegram-mcp-worker MCP server (the full Bot API through 8 tools in meta-mode on a Cloudflare Worker). Use whenever the task involves Telegram — sending a message, photo, document or poll to a chat, reading a chat or the bot's updates, checking webhook status, or formatting rich Telegram content.
+description: This skill should be used whenever a task involves Telegram through the telegram MCP server - "send this to Telegram", "post to my channel", "send this file / PDF / photo / video to the channel", "upload a local file to Telegram", "which channels or chats does the bot have", "make a poll", "add buttons", "edit / delete / pin / forward that post", "download the file from this t.me link", or checking the bot's updates and webhook. Explains which tool to use, how to send local files, how to find a chat_id, and how to fix common errors.
 ---
 
-# Telegram via telegram-mcp-worker
+# Using the Telegram MCP
 
-The `telegram` MCP server exposes the whole Telegram Bot API. The bot
-token lives inside the Worker; you never need it, and you must never ask
-the user for it. If a call fails with 401, the client's `MCP_AUTH_TOKEN`
-environment variable is missing or wrong — say that instead.
+The `telegram` MCP server gives access to the whole Telegram Bot API. The bot
+token lives on the server: never ask the user for it.
 
-It runs in meta-mode (8 tools): find a method with `telegram_find`, then
-call it through `telegram_call` with its camelCase Bot API name (e.g.
-`getMe`, `sendMessage`) and a `params` object. The snake_case names in the
-sections below are the pre-meta-mode tool names — the method they map to
-is the camelCase form (`send_message` → `sendMessage`,
-`get_webhook_info` → `getWebhookInfo`).
+## Pick the tool
 
-## First check
+| Goal | Tool |
+|------|------|
+| Send a file from disk | `get_upload_link`, then run its curl command |
+| Find a channel or chat ID | `list_chats` |
+| Send text, or a file by URL / `file_id` | `telegram_call` |
+| Anything else in the Bot API | `telegram_find`, then `telegram_call` |
+| Learn the shape of rich posts, albums, buttons, polls | `telegram_format` |
+| Download a file by `file_id` | `download_file` |
+| Download the file in an existing message | `get_message_file` |
 
-Call `telegram_call` with `{"method": "getMe"}` once per session before
-other work. It proves the whole
-chain (client → Worker → Telegram) and returns the bot's username and id.
+If a tool is missing from the server, the deployment is older than this skill.
+Say so and fall back to `telegram_call`.
 
-## Sending
+`telegram_call` takes a camelCase method and a `params` object:
 
-- `send_message` — text up to 4096 characters. `chat_id` is a numeric id
-  or a public `@username`. If the server was configured with a default
-  chat, `chat_id` may be omitted.
-- Longer or structured posts: `send_rich_message` (up to 32768 characters,
-  headings, tables, lists, media). Documents, photos, video and audio go
-  through `send_document`, `send_photo`, `send_video`, `send_audio` —
-  prefer `file_id` or URL arguments; uploads from local paths fail on the
-  Worker.
-- Before building any non-trivial payload (`rich_message`, `media`,
-  `reply_markup`, `poll`, inline keyboards), call `telegram_format` for
-  that topic first and follow the shape it returns exactly. Never guess
-  Telegram's JSON shapes.
+```json
+{"method": "sendMessage", "params": {"chat_id": "@mychannel", "text": "Hello"}}
+```
 
-## Receiving
+## Choose the chat first
 
-- A webhook is registered for this bot, so `get_updates` returns an error
-  — that is expected, not a fault. Incoming updates are written to the
-  Worker log (Cloudflare dashboard → the Worker → Logs).
-- `get_webhook_info` shows the registered URL, pending update count and
-  the last delivery error. Use it to diagnose delivery problems.
-- Only suggest `delete_webhook` if the user explicitly wants to go back
-  to polling with `get_updates`.
+1. Use the chat the user named. A public channel works as `@username`; a
+   private one needs its numeric ID, which starts with `-100`. If the user
+   gives a bare number such as `1234567890` for a channel (as in
+   `t.me/c/1234567890/5`), use `-1001234567890`.
+2. If only a title is known, call `list_chats` and match it. If several match,
+   ask.
+3. If it is not listed, ask for its `@username` or ID and call `getChat` on it.
+   That also adds it to the list. The Bot API cannot discover chats itself, so
+   an absent chat does not mean the bot is not in it.
 
-## Reading chats
+**Leaving out `chat_id` sends to the server's default chat, not to the
+channel.** Always pass it when the user named a destination.
 
-- `get_chat` for chat details, `get_chat_member` / `get_chat_administrators`
-  for membership, `get_chat_history`-style reads are not part of the Bot
-  API — bots only see updates addressed to them, not full history.
+Posts are visible to subscribers at once. Post to a channel only when the user
+asked for it, and do not send test messages there.
 
-## Meta-mode
+## Send a file
 
-The server runs in meta-mode: only `telegram_find` and `telegram_call`
-(plus `telegram_format`, `download_file`, `get_message_file` and the TRAIL
-tools) are visible. Find the method name with `telegram_find`, check its
-schema, then invoke it through `telegram_call` — e.g.
-`{"method": "getMe"}` or
-`{"method": "sendMessage", "params": {"chat_id": "...", "text": "..."}}`.
+**From disk (up to 50 MB):** call `get_upload_link`:
 
-## Limits to respect
+```json
+{"chat_id": "@mychannel", "type": "document", "caption": "Weekly report"}
+```
 
-- The Worker cannot run filesystem tools: local-path uploads and the
-  TRAIL log tools return errors. Work around them with `file_id`/URL-based
-  calls.
-- To get a file out of Telegram: `download_file` (by `file_id`) or
-  `get_message_file` (by chat + message ID; for `t.me/c/1234567890/150`
-  use `from_chat_id` `-1001234567890`, `message_id` `150`). Both return a
-  download URL that expires after about an hour, so fetch it promptly.
-  The Bot API has no "read message by ID" method; `get_message_file` is
-  the way to reach an old message's file.
-- Respect Telegram rate limits the server reports (429 with
-  `retry_after`); do not retry in a tight loop.
+Run the returned curl command with the real path. Notes:
+
+- `document` keeps the file unchanged. `photo` and `video` display inline, but
+  Telegram compresses photos and limits them to 10 MB.
+- The chat and caption are fixed in the link. To change them, get a new link.
+- Run the command once: each run posts the file again. After a timeout, check
+  with the user before repeating it.
+- Links expire after 15 minutes.
+
+**From a URL:** pass a direct https link as the file field. The server
+downloads it (up to 50 MB):
+
+```json
+{"method": "sendDocument", "params": {"chat_id": "@mychannel", "document": "https://example.com/report.pdf"}}
+```
+
+**Already on Telegram:** pass its `file_id` the same way.
+
+**No shell and a tiny file (a few KB):** pass
+`{"base64": "...", "filename": "..."}` as the file field. Do not do this for
+larger files: the whole file would have to be written out as tokens.
+
+A local path string such as `"/tmp/report.pdf"` never works in
+`telegram_call`, because the server cannot read the agent's disk.
+
+## Write posts
+
+- Limits: 4096 characters for a message, 1024 for a caption. For longer or
+  structured posts use `sendRichMessage`.
+- Call `telegram_format` with the topic (`rich_message`, `media`,
+  `reply_markup`, `poll`) before building those payloads. Do not guess them.
+- With `parse_mode: "HTML"`, escape `<`, `>` and `&` in ordinary text. It is
+  safer than MarkdownV2, which needs many more characters escaped.
+- Sends return a `message_id`. Keep it: `editMessageText`, `deleteMessage`,
+  `pinChatMessage` and replies need it.
+
+## Read
+
+- Bots cannot read chat history or search old messages. Say so instead of
+  looking for a method.
+- To get the file in `t.me/c/1234567890/150`, call `get_message_file` with
+  `from_chat_id` `-1001234567890` and `message_id` `150`. For
+  `t.me/name/150`, use `@name`. The download URL expires in about an hour.
+- `getWebhookInfo` shows whether a webhook is set. If its `url` is empty,
+  `getUpdates` works. If not, `getUpdates` fails and updates go to the webhook;
+  do not delete the webhook unless the user asks.
+
+## Fix errors
+
+| Error | Meaning and fix |
+|-------|-----------------|
+| `unauthorized` / 401 from the MCP server | The client's `MCP_AUTH_TOKEN` is missing or wrong. Tell the user. |
+| `invalid_ticket` | The upload link expired. Call `get_upload_link` again. |
+| curl cannot connect, or a proxy returns 403 | The sandbox blocks the server's host. Ask the user to allow that host in the environment's network settings, or send by URL. |
+| `chat not found` | Wrong ID (often a missing `-100`), or the bot is not in the chat. |
+| `need administrator rights`, `not enough rights`, `CHAT_WRITE_FORBIDDEN` | The user must make the bot a channel admin with "Post messages". |
+| `bot can't initiate conversation with a user` | That person must press Start on the bot first. |
+| `can't parse entities` | Broken formatting. Fix the escaping or drop `parse_mode`. |
+| 429 with `retry_after` | Wait that many seconds. The server already retried. |
