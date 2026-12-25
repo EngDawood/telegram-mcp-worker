@@ -153,6 +153,7 @@ setCustomEmojiStickerSetThumbnail
 setGameScore
 setManagedBotAccessSettings
 setMessageReaction
+setMySettings
 setMyCommands
 setMyDefaultAdministratorRights
 setMyDescription
