@@ -79,6 +79,33 @@ describe("Method Registry", () => {
     expect(tooLong.success).toBe(false);
   });
 
+  it("validates setMySettings (Bot API 10.5) params", () => {
+    const method = findMethodByApiName("setMySettings")!;
+    expect(method).toBeDefined();
+    expect(method.toolName).toBe("set_my_settings");
+    expect(method.annotations?.readOnlyHint).toBe(false);
+    const schema = buildZodSchema(method.params);
+
+    // Every parameter is optional: unspecified settings remain unchanged.
+    expect(schema.safeParse({}).success).toBe(true);
+    expect(schema.safeParse({
+      supports_inline_queries: true,
+      inline_query_placeholder: "Search…",
+      inline_feedback_share_denominator: 100,
+      can_read_all_group_messages: false,
+      has_topic_sidebar: true,
+      callback_query_mode: "auto",
+    }).success).toBe(true);
+    expect(schema.safeParse({ inline_feedback_share_denominator: 0 }).success).toBe(true);
+
+    // Denominator must be one of 0, 1, 10, 100, 1000.
+    expect(schema.safeParse({ inline_feedback_share_denominator: 5 }).success).toBe(false);
+    // Callback query mode is a closed enum.
+    expect(schema.safeParse({ callback_query_mode: "sometimes" }).success).toBe(false);
+    // Flags are booleans, not strings.
+    expect(schema.safeParse({ can_join_groups: "yes" }).success).toBe(false);
+  });
+
   it("validates sendPoll with v9.6 params", () => {
     const method = findMethodByApiName("sendPoll")!;
     expect(method).toBeDefined();

@@ -1,7 +1,7 @@
 {
   "name": "telegram-mcp-worker",
   "version": "0.2.0",
-  "description": "Ultimate Telegram Bot API v10.2 MCP Server — 185 methods incl. rich messages, meta-mode, rate limiting, circuit breaker",
+  "description": "Ultimate Telegram Bot API v10.2 MCP Server — 186 methods incl. rich messages, meta-mode, rate limiting, circuit breaker",
   "type": "module",
   "main": "dist/index.js",
   "bin": {

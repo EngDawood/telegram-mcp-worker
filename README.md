@@ -2,7 +2,7 @@
 
 # telegram-mcp-worker
 
-**Ultimate MCP server for Telegram Bot API — 185 methods, full v10.2 coverage, rich messages, meta-mode, rate limiting, circuit breaker — running on Cloudflare Workers.**
+**Ultimate MCP server for Telegram Bot API — 186 methods, full v10.2 coverage plus setMySettings from v10.5, rich messages, meta-mode, rate limiting, circuit breaker — running on Cloudflare Workers.**
 
 [![Stars](https://img.shields.io/github/stars/EngDawood/telegram-mcp-worker?style=flat-square)](https://github.com/EngDawood/telegram-mcp-worker/stargazers)
 [![License](https://img.shields.io/github/license/EngDawood/telegram-mcp-worker?style=flat-square)](LICENSE)
@@ -11,7 +11,7 @@
 
 </div>
 
-185/185 Bot API methods with Zod validation, token masking, tool annotations, and zero bloat (3 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 195 tools collapse to 12, saving ~99% of the context tokens the tool definitions used to take.
+186 Bot API methods (all of v10.2, plus setMySettings from v10.5; the remaining v10.3–v10.5 methods are not yet covered) with Zod validation, token masking, tool annotations, and zero bloat (3 dependencies) — served over stateless Streamable HTTP. The same Worker also receives bot updates through a built-in webhook endpoint, so one deployment covers both sending and receiving. The live deployment runs in [meta-mode](#meta-mode): the 196 tools collapse to 12, saving ~99% of the context tokens the tool definitions used to take.
 
 **Live deployment:** `https://telegram-mcp-worker.engdawood.workers.dev`
 
@@ -68,7 +68,7 @@ Point any MCP client at the hosted endpoint:
 
 The live deployment runs in meta-mode (`TELEGRAM_META_MODE=true` in
 `wrangler.toml` under `[vars]`). Instead of one MCP tool per Bot API method
-(195 tools, each carrying its full input schema), the server exposes only 12
+(196 tools, each carrying its full input schema), the server exposes only 12
 tools — `telegram_find`, `telegram_call`, `telegram_format`,
 `download_file`, `get_message_file`, `get_upload_link`, `list_chats`,
 `telegraph_read`, `telegraph_write` and the TRAIL tools (`get_trail`,
@@ -86,7 +86,7 @@ through the two meta-tools:
 To enable it on your own deployment, set `TELEGRAM_META_MODE` to `"true"`
 as a plain Variable (not a Secret) — in `wrangler.toml` under `[vars]` or in
 the dashboard under Settings → Variables — and redeploy. Remove it (or set
-it to `"false"`) to go back to the standard 195-tool mode.
+it to `"false"`) to go back to the standard 196-tool mode.
 
 ## Claude plugin
 
@@ -359,7 +359,7 @@ Telegram   ──POST /webhook───────▶ Worker ──▶ update w
   `src/mcp/server.ts` assembles the MCP server and the Telegram client from the
   configuration; the Worker entry (`src/worker.ts`) and the original stdio
   entry (`src/index.ts`) both use it unchanged.
-- **Declarative tool registry.** All 185 Bot API methods are defined as
+- **Declarative tool registry.** All 186 Bot API methods are defined as
   data — name, Bot API endpoint, Zod input schema — and served by one
   generic handler, alongside the `telegram_format` helper, `download_file`,
   `get_message_file`, `get_upload_link`, `list_chats`, the Telegraph tools and the TRAIL tools. With `TELEGRAM_META_MODE=true` the registry
